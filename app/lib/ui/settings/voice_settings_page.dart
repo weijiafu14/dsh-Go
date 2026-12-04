@@ -9,6 +9,7 @@ import '../../l10n/l10n.dart';
 import '../../speech/speech_audio.dart';
 import '../../speech/speech_settings.dart';
 import '../../state/android_features.dart';
+import '../../state/hush_settings.dart';
 import '../../state/streaming_asr_model_state.dart';
 import '../../state/streaming_asr_state.dart' show SystemAsrReadiness, ohosStreamingAsrReadyProvider;
 import '../../state/voice_model_state.dart';
@@ -153,6 +154,7 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
             ),
           ],
         ),
+        const _HushVoiceSection(),
         SettingsSection(
           title: l10n.voiceModeSection,
           footer: harmonyLocal ? Text(l10n.harmonyVoiceLocalLine, key: const ValueKey('voice-local-line')) : null,
@@ -786,4 +788,140 @@ class _Actions extends StatelessWidget {
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, spacing: 8, children: children);
     },
   );
+}
+
+/// Settings card for Hush quiet streaming dictation & in-place Agentic editing.
+class _HushVoiceSection extends ConsumerStatefulWidget {
+  const _HushVoiceSection();
+
+  @override
+  ConsumerState<_HushVoiceSection> createState() => _HushVoiceSectionState();
+}
+
+class _HushVoiceSectionState extends ConsumerState<_HushVoiceSection> {
+  final _endpoints = TextEditingController();
+  final _token = TextEditingController();
+  bool _synced = false;
+  bool _probing = false;
+  HushProbeResult? _probe;
+
+  void _syncFrom(HushSettings s) {
+    if (_synced || !s.loaded) return;
+    _synced = true;
+    _endpoints.text = s.endpoints.join('\n');
+    _token.text = s.token;
+  }
+
+  @override
+  void dispose() {
+    _endpoints.dispose();
+    _token.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveAndTest() async {
+    final notifier = ref.read(hushSettingsProvider.notifier);
+    final rawList = _endpoints.text
+        .split(RegExp(r'[\n,]'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    await notifier.setEndpoints(rawList);
+    await notifier.setToken(_token.text);
+    if (!mounted) return;
+    setState(() {
+      _probing = true;
+      _probe = null;
+    });
+    final res = await notifier.testConnection();
+    if (!mounted) return;
+    setState(() {
+      _probing = false;
+      _probe = res;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = ref.watch(hushSettingsProvider);
+    final notifier = ref.read(hushSettingsProvider.notifier);
+    _syncFrom(s);
+
+    final theme = Theme.of(context);
+    final dsh = DshColors.of(context);
+
+    return SettingsSection(
+      title: 'Hush 气声输入',
+      footer: const Text('按住麦克风轻声说话，上滑进入靛蓝改稿区（滑回继续听写），左滑取消，轻点锁定免按住。连不上 Mac 时自动降级本机语音。'),
+      children: [
+        SettingsSwitchTile(
+          key: const ValueKey('hush-voice-enabled'),
+          title: '启用 Hush 气声输入',
+          subtitle: s.configured ? '已配置 ${s.endpoints.length} 个服务地址' : '需填写 Mac hush-input 服务地址',
+          value: s.enabled,
+          onChanged: (v) => unawaited(notifier.setEnabled(v)),
+        ),
+        SettingsSwitchTile(
+          key: const ValueKey('hush-whisper-mode'),
+          title: '轻声模式（6× 预放大 + 高频气声门控）',
+          subtitle: s.whisperMode ? '适合工位轻声/气声说话，自动过滤环境低频噪声' : '正常音量麦克风模式',
+          value: s.whisperMode,
+          onChanged: (v) => unawaited(notifier.setWhisperMode(v)),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextField(
+                controller: _endpoints,
+                minLines: 1,
+                maxLines: 3,
+                keyboardType: TextInputType.url,
+                decoration: const InputDecoration(
+                  labelText: 'Mac Hush 地址（每行一个，如 ws://192.168.1.86:8765/ws/stream）',
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _token,
+                obscureText: true,
+                enableSuggestions: false,
+                autocorrect: false,
+                decoration: const InputDecoration(
+                  labelText: 'Bearer 密钥（对应 Mac ~/.hush-input/lan-auth.json）',
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  FilledButton.tonal(
+                    onPressed: _probing ? null : _saveAndTest,
+                    child: Text(_probing ? '检测中…' : '保存并测试连接'),
+                  ),
+                  if (_probe != null) ...[
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        _probe!.message,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: _probe!.ok ? dsh.success : dsh.danger,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
 }

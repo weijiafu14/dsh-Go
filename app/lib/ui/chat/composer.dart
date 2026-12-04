@@ -24,6 +24,8 @@ import '../pets/pet_perch.dart';
 import '../settings/voice_settings_page.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
+import 'voice/hush_voice_controller.dart';
+import 'voice/hush_widgets.dart';
 import 'voice/voice_controller.dart';
 import 'voice/voice_widgets.dart';
 import 'widgets/quote_chip.dart' show ClosingTrayChild;
@@ -61,6 +63,7 @@ class Composer extends StatefulWidget {
     this.hasAttachments = false,
     this.onSendOptions,
     this.voice,
+    this.hush,
     this.onKeyEvent,
     this.placeholder,
     this.waiting = false,
@@ -114,6 +117,9 @@ class Composer extends StatefulWidget {
 
   /// 语音输入;null 或不可用时没有麦克风。
   final VoiceInputController? voice;
+
+  /// Hush 气声流式输入与原地改稿控制器。
+  final HushVoiceController? hush;
 
   /// Hardware keys in the text field first go here (the `@` picker's
   /// arrows / Enter / Esc).
@@ -197,6 +203,8 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
   Duration? _lastEscape;
   // Keep the editor and its input connection when the footer changes the layout.
   final _fieldKey = GlobalKey();
+  // Keep Hush's pointer Listener mounted across idle <-> active layout transitions.
+  final _hushKey = GlobalKey();
   late final _draftEmpty = ValueNotifier(widget.controller.text.trim().isEmpty);
 
   void _draftChanged() {
@@ -373,7 +381,7 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
     if (sendEnter && (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter)) {
       if (event is KeyRepeatEvent) return KeyEventResult.handled;
       final draft = widget.controller.text.trim().isNotEmpty || widget.hasAttachments || widget.sendWhenEmpty;
-      final dictating = widget.voice?.active ?? false;
+      final dictating = (widget.voice?.active ?? false) || (widget.hush?.active ?? false);
       if (draft && widget.connected && !widget.busy && !dictating) _send();
       return KeyEventResult.handled;
     }
@@ -400,6 +408,7 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
     super.initState();
     widget.controller.addListener(_draftChanged);
     widget.voice?.onMessage = _voiceMessage;
+    widget.hush?.onMessage = _voiceMessage;
     widget.focusNode?.addListener(_focusChanged);
   }
 
@@ -437,6 +446,12 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
       }
       widget.voice?.onMessage = _voiceMessage;
     }
+    if (oldWidget.hush != widget.hush) {
+      if (oldWidget.hush?.onMessage == _voiceMessage) {
+        oldWidget.hush?.onMessage = null;
+      }
+      widget.hush?.onMessage = _voiceMessage;
+    }
   }
 
   @override
@@ -449,6 +464,9 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
     _openController.dispose();
     if (widget.voice?.onMessage == _voiceMessage) {
       widget.voice?.onMessage = null;
+    }
+    if (widget.hush?.onMessage == _voiceMessage) {
+      widget.hush?.onMessage = null;
     }
     super.dispose();
   }
@@ -494,298 +512,364 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
     final line = MediaQuery.textScalerOf(context).scale(_fontSize) * _lineHeight;
     final textPad = math.max(4.0, (_keySize - line) / 2);
     final voice = widget.voice;
+    final hush = widget.hush;
     voice?.ensureFresh();
     final themeStyle = DshThemeStyle.of(context);
     final themeHint = themeStyle.localized(themeStyle.components.composerHint);
 
     // The chat page's pet stands on the composer's top edge (outside a pet
     // stage this is a plain pass-through).
-    return PetPerch(
-      kind: PerchKind.composer,
-      child: _ComposerGlass(
-        open: widget.footer == null ? null : _open,
-        child: ListenableBuilder(
-          // The editor listens to text, selection and composing changes itself.
-          // Its surrounding controls only need the draft's empty/nonempty edge.
-          listenable: Listenable.merge([_draftEmpty, ?voice]),
-          builder: (context, _) {
-            final phase = voice?.phase ?? VoicePhase.idle;
-            final dictating = phase == VoicePhase.listening || phase == VoicePhase.transcribing;
-            final empty = _draftEmpty.value && !widget.hasAttachments;
-            final showStop = widget.running && empty && !dictating;
-            final showMic = !dictating && !showStop && empty && !widget.busy && (voice?.available ?? false);
-            final enabled =
-                !widget.busy && widget.connected && widget.sessionReady && (showStop || !empty || widget.sendWhenEmpty);
-            final emptySend = empty && widget.sendWhenEmpty && !showStop && !showMic && !dictating;
-            final waiting = widget.waiting || widget.waitHint != null;
-            final hint = switch (phase) {
-              VoicePhase.listening => l10n.chatListeningEllipsis,
-              VoicePhase.transcribing => l10n.chatTranscribingEllipsis,
-              _ =>
-                !widget.connected
-                    ? l10n.chatConnectToSend
-                    : !widget.sessionReady
-                    ? l10n.stateChatSynchronizing
-                    : widget.waitHint ??
-                          (widget.running && !waiting
-                              ? l10n.chatGeneratingSteerHint
-                              : widget.placeholder ?? themeHint ?? l10n.chatComposerHint),
-            };
-            final leading = dictating
-                ? VoiceCancelKey(key: const ValueKey('voice-cancel'), onPressed: voice!.cancel)
-                : widget.leading;
-            final accessory = dictating
-                ? VoiceWaveform(level: voice!.level, active: phase == VoicePhase.listening)
-                : widget.accessory;
-
-            final _KeyMode mode;
-            if (dictating) {
-              mode = _KeyMode.stopVoice;
-            } else if (showStop) {
-              mode = _KeyMode.stopRun;
-            } else if (showMic) {
-              mode = _KeyMode.mic;
-            } else {
-              mode = _KeyMode.send;
-            }
-            final keyBusy =
-                widget.busy ||
-                (showStop && widget.stopping) ||
-                phase == VoicePhase.transcribing ||
-                phase == VoicePhase.starting;
-
-            final leadingKey = leading == null
-                ? null
-                : AnimatedSwitcher(
-                    duration: AppMotion.of(context, AppMotion.quick),
-                    transitionBuilder: (child, anim) => FadeTransition(
-                      opacity: anim,
-                      child: ScaleTransition(scale: anim, child: child),
-                    ),
-                    child: KeyedSubtree(key: ValueKey(dictating), child: leading),
-                  );
-            final field = Focus(
-              key: _fieldKey,
-              canRequestFocus: false,
-              skipTraversal: true,
-              onKeyEvent: _hardwareKey,
-              onFocusChange: (hasFocus) {
-                if (!hasFocus) _lastEscape = null;
-              },
-              child: Focus(
-                canRequestFocus: false,
-                skipTraversal: true,
-                onKeyEvent: widget.onKeyEvent,
-                child: TextField(
-                  groupId: widget.groupId,
-                  controller: widget.controller,
-                  focusNode: widget.focusNode,
-                  contentInsertionConfiguration: switch (widget.onContentInserted) {
-                    final onInserted? => ContentInsertionConfiguration(
-                      onContentInserted: onInserted,
-                      allowedMimeTypes: const ['image/png', 'image/jpeg', 'image/gif', 'image/webp'],
-                    ),
-                    null => null,
-                  },
-                  readOnly: dictating || phase == VoicePhase.starting,
-                  minLines: 1,
-                  maxLines: widget.maxLines,
-                  keyboardType: TextInputType.multiline,
-                  textInputAction: TextInputAction.newline,
-                  textCapitalization: TextCapitalization.sentences,
-                  style: textStyle,
-                  cursorColor: theme.colorScheme.primary,
-                  decoration: InputDecoration(
-                    hintText: hint,
-                    hintMaxLines: 1,
-                    hintStyle: theme.textTheme.bodyLarge?.copyWith(
-                      fontSize: _fontSize,
-                      color: dsh.textTertiary,
-                      height: 1.45,
-                    ),
-                    filled: false,
-                    isDense: true,
-                    border: InputBorder.none,
-                    enabledBorder: InputBorder.none,
-                    focusedBorder: InputBorder.none,
-                    disabledBorder: InputBorder.none,
-                    contentPadding: EdgeInsets.symmetric(vertical: textPad),
-                  ),
-                ),
-              ),
-            );
-            final sendKey = _SendButton(
-              mode: mode,
-              busy: keyBusy,
-              quiet: (showStop && waiting && !widget.stopping) || emptySend,
-              sendLabel: emptySend ? widget.emptySendLabel : null,
-              enabled: switch (mode) {
-                _KeyMode.mic => true,
-                _KeyMode.stopVoice => phase == VoicePhase.listening,
-                _ => enabled,
-              },
-              onLongPress: mode != _KeyMode.send || !enabled ? null : widget.onSendOptions,
-              onTap: () {
-                switch (mode) {
-                  case _KeyMode.stopRun:
-                    _stop();
-                  case _KeyMode.send:
-                    _send();
-                  case _KeyMode.mic:
-                    _startVoice();
-                  case _KeyMode.stopVoice:
-                    voice?.stop();
-                }
-              },
-            );
-            final footer = widget.footer;
-            final accessorySlot = SmoothSize(
-              duration: AppMotion.of(context, AppMotion.quick),
-              curve: AppMotion.std,
-              alignment: AlignmentDirectional.centerEnd,
-              child: AnimatedSwitcher(
-                duration: AppMotion.of(context, AppMotion.quick),
-                switchInCurve: AppMotion.std,
-                switchOutCurve: AppMotion.std,
-                transitionBuilder: (child, anim) => FadeTransition(
-                  opacity: anim,
-                  child: ScaleTransition(scale: Tween(begin: 0.9, end: 1.0).animate(anim), child: child),
-                ),
-                child: accessory == null
-                    ? const SizedBox.shrink(key: ValueKey('none'))
-                    : Padding(
-                        key: ValueKey(dictating ? 'voice-wave' : 'accessory'),
-                        padding: EdgeInsets.only(right: footer == null ? 2 : _keyGap),
-                        child: accessory,
-                      ),
-              ),
-            );
-            final row = footer == null
-                ? Row(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      if (leadingKey != null) ...[leadingKey, const SizedBox(width: 8)],
-                      Expanded(child: field),
-                      const SizedBox(width: 8),
-                      accessorySlot,
-                      sendKey,
-                    ],
-                  )
-                : _ComposerRows(
-                    open: _open,
-                    onRestWidthChanged: _onRestWidthChanged,
-                    // A new line grows the glass here: opening is its own motion, with no
-                    // second one chasing it.
-                    text: SmoothSize(
-                      duration: AppMotion.of(context, AppMotion.quick),
-                      curve: AppMotion.std,
-                      alignment: Alignment.bottomCenter,
-                      child: field,
-                    ),
-                    leading: leadingKey ?? const SizedBox.shrink(),
-                    footer: dictating
-                        ? const SizedBox.shrink()
-                        : FadeTransition(
-                            opacity: _footerFade,
-                            child: Listener(
-                              behavior: HitTestBehavior.translucent,
-                              onPointerDown: (_) => _clearHiddenKeyboardFocus(),
-                              child: footer,
-                            ),
-                          ),
-                    // Exactly a key tall, whatever sits beside the key: the row's height is
-                    // what keeps the gaps around it even.
-                    trailing: SizedBox(
-                      height: _keySize,
-                      child: Row(
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (hush != null)
+          ValueListenableBuilder<bool>(
+            valueListenable: _draftEmpty,
+            builder: (_, isEmpty, _) => HushStatusStrip(hush: hush, hasDraft: !isEmpty),
+          ),
+        if (hush != null) HushUndoBanner(hush: hush),
+        PetPerch(
+          kind: PerchKind.composer,
+          child: _ComposerGlass(
+            open: widget.footer == null ? null : _open,
+            child: ListenableBuilder(
+              // The editor listens to text, selection and composing changes itself.
+              // Its surrounding controls only need the draft's empty/nonempty edge.
+              listenable: Listenable.merge([_draftEmpty, ?voice, ?hush]),
+              builder: (context, _) {
+                final phase = voice?.phase ?? VoicePhase.idle;
+                final hushActive = hush?.active ?? false;
+                final hushReady = (hush?.available ?? false) && !widget.busy;
+                final dictating = phase == VoicePhase.listening || phase == VoicePhase.transcribing;
+                final anyVoiceActive = dictating || hushActive;
+                final empty = _draftEmpty.value && !widget.hasAttachments;
+                final showStop = widget.running && empty && !anyVoiceActive;
+                final showHushAsPrimary = !dictating && !showStop && empty && hushReady;
+                final showHushBesideSend = !dictating && !hushActive && !showHushAsPrimary && hushReady;
+                final showMic = !anyVoiceActive && !showStop && !showHushAsPrimary && empty && !widget.busy && (voice?.available ?? false);
+                final enabled =
+                    !widget.busy && widget.connected && widget.sessionReady && (showStop || !empty || widget.sendWhenEmpty);
+                final emptySend = empty && widget.sendWhenEmpty && !showStop && !showMic && !showHushAsPrimary && !anyVoiceActive;
+                final waiting = widget.waiting || widget.waitHint != null;
+                final hint = hushActive
+                    ? (hush!.voiceMode == HushVoiceMode.edit
+                        ? '轻声说出修改要求…'
+                        : (hush.whisperMode ? '正在轻声听写…' : l10n.chatListeningEllipsis))
+                    : switch (phase) {
+                        VoicePhase.listening => l10n.chatListeningEllipsis,
+                        VoicePhase.transcribing => l10n.chatTranscribingEllipsis,
+                        _ =>
+                          !widget.connected
+                              ? l10n.chatConnectToSend
+                              : !widget.sessionReady
+                              ? l10n.stateChatSynchronizing
+                              : widget.waitHint ??
+                                    (widget.running && !waiting
+                                        ? l10n.chatGeneratingSteerHint
+                                        : widget.placeholder ?? themeHint ?? l10n.chatComposerHint),
+                      };
+                final leading = dictating
+                    ? VoiceCancelKey(key: const ValueKey('voice-cancel'), onPressed: voice!.cancel)
+                    : widget.leading;
+                final Widget? hushTrigger = hushReady || hushActive
+                    ? HushTriggerKey(
+                        key: _hushKey,
+                        hush: hush!,
+                        hasDraft: !empty,
+                        compact: showHushBesideSend,
+                      )
+                    : null;
+                final Widget? accessory = dictating
+                    ? VoiceWaveform(level: voice!.level, active: phase == VoicePhase.listening)
+                    : showHushBesideSend && hushTrigger != null
+                    ? Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          accessorySlot,
-                          sendKey,
+                          if (widget.accessory != null) ...[widget.accessory!, const SizedBox(width: 4)],
+                          hushTrigger,
                         ],
+                      )
+                    : widget.accessory;
+
+                final _KeyMode mode;
+                if (dictating) {
+                  mode = _KeyMode.stopVoice;
+                } else if (showStop) {
+                  mode = _KeyMode.stopRun;
+                } else if (showMic) {
+                  mode = _KeyMode.mic;
+                } else {
+                  mode = _KeyMode.send;
+                }
+                final keyBusy =
+                    widget.busy ||
+                    (showStop && widget.stopping) ||
+                    phase == VoicePhase.transcribing ||
+                    phase == VoicePhase.starting;
+
+                final leadingKey = leading == null
+                    ? null
+                    : AnimatedSwitcher(
+                        duration: AppMotion.of(context, AppMotion.quick),
+                        transitionBuilder: (child, anim) => FadeTransition(
+                          opacity: anim,
+                          child: ScaleTransition(scale: anim, child: child),
+                        ),
+                        child: KeyedSubtree(key: ValueKey(dictating), child: leading),
+                      );
+                final field = Focus(
+                  key: _fieldKey,
+                  canRequestFocus: false,
+                  skipTraversal: true,
+                  onKeyEvent: _hardwareKey,
+                  onFocusChange: (hasFocus) {
+                    if (!hasFocus) _lastEscape = null;
+                  },
+                  child: Focus(
+                    canRequestFocus: false,
+                    skipTraversal: true,
+                    onKeyEvent: widget.onKeyEvent,
+                    child: TextField(
+                      groupId: widget.groupId,
+                      controller: widget.controller,
+                      focusNode: widget.focusNode,
+                      contentInsertionConfiguration: switch (widget.onContentInserted) {
+                        final onInserted? => ContentInsertionConfiguration(
+                          onContentInserted: onInserted,
+                          allowedMimeTypes: const ['image/png', 'image/jpeg', 'image/gif', 'image/webp'],
+                        ),
+                        null => null,
+                      },
+                      readOnly: anyVoiceActive || phase == VoicePhase.starting,
+                      minLines: 1,
+                      maxLines: widget.maxLines,
+                      keyboardType: TextInputType.multiline,
+                      textInputAction: TextInputAction.newline,
+                      textCapitalization: TextCapitalization.sentences,
+                      style: textStyle,
+                      cursorColor: theme.colorScheme.primary,
+                      decoration: InputDecoration(
+                        hintText: hint,
+                        hintMaxLines: 1,
+                        hintStyle: theme.textTheme.bodyLarge?.copyWith(
+                          fontSize: _fontSize,
+                          color: dsh.textTertiary,
+                          height: 1.45,
+                        ),
+                        filled: false,
+                        isDense: true,
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        disabledBorder: InputBorder.none,
+                        contentPadding: EdgeInsets.symmetric(vertical: textPad),
                       ),
                     ),
-                  );
-            if (widget.modeLabel case final label?) _lastModeLabel = label;
-            // The tray unfolds above the text and folds away again: the
-            // glass grows and shrinks, the text row never jumps.
-            final content = Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                ExpandReveal(
-                  open: widget.modeLabel != null,
-                  child: _lastModeLabel == null
-                      ? const SizedBox.shrink()
-                      : Padding(
-                          padding: const EdgeInsets.fromLTRB(_keyGap, 2, _keyGap, _keyGap),
-                          child: Text(
-                            _lastModeLabel!,
-                            style: theme.textTheme.labelMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-                          ),
-                        ),
-                ),
-                ExpandReveal(
-                  open: widget.tray != null,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(_keyGap, 2, _keyGap, _keyGap),
-                    child: ClosingTrayChild(widget.tray),
                   ),
-                ),
-                // A new line grows the glass instead of popping it: anchored
-                // at the bottom, where the caret and the keys stay put.
-                if (footer != null)
-                  row
-                else
-                  SmoothSize(
+                );
+                final Widget trailingPrimaryKey = showHushAsPrimary && hushTrigger != null
+                    ? hushTrigger
+                    : _SendButton(
+                        mode: mode,
+                        busy: keyBusy,
+                        quiet: (showStop && waiting && !widget.stopping) || emptySend,
+                        sendLabel: emptySend ? widget.emptySendLabel : null,
+                        enabled: switch (mode) {
+                          _KeyMode.mic => true,
+                          _KeyMode.stopVoice => phase == VoicePhase.listening,
+                          _ => enabled,
+                        },
+                        onLongPress: mode != _KeyMode.send || !enabled ? null : widget.onSendOptions,
+                        onTap: () {
+                          switch (mode) {
+                            case _KeyMode.stopRun:
+                              _stop();
+                            case _KeyMode.send:
+                              _send();
+                            case _KeyMode.mic:
+                              _startVoice();
+                            case _KeyMode.stopVoice:
+                              voice?.stop();
+                          }
+                        },
+                      );
+                final footer = widget.footer;
+                final accessorySlot = SmoothSize(
+                  duration: AppMotion.of(context, AppMotion.quick),
+                  curve: AppMotion.std,
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: AnimatedSwitcher(
                     duration: AppMotion.of(context, AppMotion.quick),
-                    curve: AppMotion.std,
-                    alignment: Alignment.bottomCenter,
-                    child: row,
+                    switchInCurve: AppMotion.std,
+                    switchOutCurve: AppMotion.std,
+                    transitionBuilder: (child, anim) => FadeTransition(
+                      opacity: anim,
+                      child: ScaleTransition(scale: Tween(begin: 0.9, end: 1.0).animate(anim), child: child),
+                    ),
+                    child: accessory == null
+                        ? const SizedBox.shrink(key: ValueKey('none'))
+                        : Padding(
+                            key: ValueKey(dictating ? 'voice-wave' : showHushBesideSend ? 'hush-accessory' : 'accessory'),
+                            padding: EdgeInsets.only(right: footer == null ? 4 : _keyGap),
+                            child: accessory,
+                          ),
                   ),
-              ],
-            );
-            final padded = Padding(
-              padding: EdgeInsets.fromLTRB(leading == null ? 18 : _keyGap, _keyGap, _keyGap, _keyGap),
-              child: content,
-            );
-            final closedBeamRadius = themeStyle.pack == null ? AppShape.xl : themeStyle.composerRadius;
-            final openedBeamRadius = themeStyle.pack == null ? AppShape.lg : themeStyle.scaleRadius(AppShape.lg);
-            Widget buildVoiceBeam(double radius) => VoiceBeam(
-              active: dictating,
-              level: voice!.level,
-              levelScale: voice.engine == VoiceEngine.system ? VoiceLevelScale.linear : VoiceLevelScale.playback,
-              borderRadius: radius,
-              child: const SizedBox.expand(),
-            );
-            // Dictating: the pet steps away from the voice controls, and a soft light
-            // (Libraries.dev Voice) rises from the glass's bottom edge with the voice,
-            // under the text and keys.
-            return PetCover(
-              active: dictating,
-              child: voice == null
-                  ? padded
-                  : Stack(
-                      children: [
-                        Positioned.fill(
-                          child: IgnorePointer(
-                            child: footer == null
-                                ? buildVoiceBeam(closedBeamRadius)
-                                : AnimatedBuilder(
-                                    animation: _open,
-                                    builder: (_, _) => buildVoiceBeam(
-                                      ui.lerpDouble(closedBeamRadius, openedBeamRadius, _open.value)!,
-                                    ),
-                                  ),
+                );
+                final Widget row = hushActive && hushTrigger != null
+                    ? Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            child: field,
+                          ),
+                          const SizedBox(height: 6),
+                          SizedBox(
+                            height: _keySize,
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: HushActiveControls(hush: hush!, hasDraft: !empty),
+                                ),
+                                hushTrigger,
+                              ],
+                            ),
+                          ),
+                        ],
+                      )
+                    : footer == null
+                    ? Row(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          if (leadingKey != null) ...[leadingKey, const SizedBox(width: 8)],
+                          Expanded(child: field),
+                          const SizedBox(width: 8),
+                          accessorySlot,
+                          trailingPrimaryKey,
+                        ],
+                      )
+                    : _ComposerRows(
+                        open: _open,
+                        onRestWidthChanged: _onRestWidthChanged,
+                        // A new line grows the glass here: opening is its own motion, with no
+                        // second one chasing it.
+                        text: SmoothSize(
+                          duration: AppMotion.of(context, AppMotion.quick),
+                          curve: AppMotion.std,
+                          alignment: Alignment.bottomCenter,
+                          child: field,
+                        ),
+                        leading: leadingKey ?? const SizedBox.shrink(),
+                        footer: dictating
+                            ? const SizedBox.shrink()
+                            : FadeTransition(
+                                opacity: _footerFade,
+                                child: Listener(
+                                  behavior: HitTestBehavior.translucent,
+                                  onPointerDown: (_) => _clearHiddenKeyboardFocus(),
+                                  child: footer,
+                                ),
+                              ),
+                        // Exactly a key tall, whatever sits beside the key: the row's height is
+                        // what keeps the gaps around it even.
+                        trailing: SizedBox(
+                          height: _keySize,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              accessorySlot,
+                              trailingPrimaryKey,
+                            ],
                           ),
                         ),
-                        padded,
-                      ],
+                      );
+                if (widget.modeLabel case final label?) _lastModeLabel = label;
+                // The tray unfolds above the text and folds away again: the
+                // glass grows and shrinks, the text row never jumps.
+                final content = Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    ExpandReveal(
+                      open: widget.modeLabel != null,
+                      child: _lastModeLabel == null
+                          ? const SizedBox.shrink()
+                          : Padding(
+                              padding: const EdgeInsets.fromLTRB(_keyGap, 2, _keyGap, _keyGap),
+                              child: Text(
+                                _lastModeLabel!,
+                                style: theme.textTheme.labelMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                              ),
+                            ),
                     ),
-            );
-          },
+                    ExpandReveal(
+                      open: widget.tray != null,
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(_keyGap, 2, _keyGap, _keyGap),
+                        child: ClosingTrayChild(widget.tray),
+                      ),
+                    ),
+                    // A new line grows the glass instead of popping it: anchored
+                    // at the bottom, where the caret and the keys stay put.
+                    if (footer != null && !hushActive)
+                      row
+                    else
+                      SmoothSize(
+                        duration: AppMotion.of(context, AppMotion.quick),
+                        curve: AppMotion.std,
+                        alignment: Alignment.bottomCenter,
+                        child: row,
+                      ),
+                  ],
+                );
+                final padded = Padding(
+                  padding: EdgeInsets.fromLTRB(leading == null && !hushActive ? 18 : _keyGap, _keyGap, _keyGap, _keyGap),
+                  child: content,
+                );
+                final closedBeamRadius = themeStyle.pack == null ? AppShape.xl : themeStyle.composerRadius;
+                final openedBeamRadius = themeStyle.pack == null ? AppShape.lg : themeStyle.scaleRadius(AppShape.lg);
+                final beamLevel = hushActive ? hush!.level : voice?.level;
+                Widget buildVoiceBeam(double radius) => VoiceBeam(
+                  active: anyVoiceActive,
+                  level: beamLevel!,
+                  levelScale: hushActive || voice?.engine == VoiceEngine.system
+                      ? VoiceLevelScale.linear
+                      : VoiceLevelScale.playback,
+                  borderRadius: radius,
+                  child: const SizedBox.expand(),
+                );
+                // Dictating: the pet steps away from the voice controls, and a soft light
+                // (Libraries.dev Voice) rises from the glass's bottom edge with the voice,
+                // under the text and keys.
+                return PetCover(
+                  active: anyVoiceActive,
+                  child: beamLevel == null
+                      ? padded
+                      : Stack(
+                          children: [
+                            Positioned.fill(
+                              child: IgnorePointer(
+                                child: footer == null
+                                    ? buildVoiceBeam(closedBeamRadius)
+                                    : AnimatedBuilder(
+                                        animation: _open,
+                                        builder: (_, _) => buildVoiceBeam(
+                                          ui.lerpDouble(closedBeamRadius, openedBeamRadius, _open.value)!,
+                                        ),
+                                      ),
+                              ),
+                            ),
+                            padded,
+                          ],
+                        ),
+                );
+              },
+            ),
+          ),
         ),
-      ),
+      ],
     );
   }
 }

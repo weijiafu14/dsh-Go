@@ -47,6 +47,7 @@ import '../../state/engine_control.dart';
 import '../../state/engine_settings_state.dart' show engineSettingsProvider;
 import '../../state/features_state.dart' show agentPresetsProvider, jobsProvider, permissionStateProvider;
 import '../../state/hosts_state.dart' show HostKind, HostRef, activeHostProvider, hostLabel;
+import '../../state/hush_settings.dart';
 import '../../state/media_generation.dart';
 import '../../state/mention_state.dart';
 import '../../state/models_state.dart';
@@ -113,6 +114,7 @@ import 'run_info.dart';
 import 'slash_palette.dart';
 import 'trajectory_sheet.dart';
 import 'usage_sheet.dart';
+import 'voice/hush_voice_controller.dart';
 import 'voice/voice_controller.dart';
 import 'widgets/activity_strip.dart';
 import 'widgets/attachments.dart';
@@ -262,6 +264,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
   /// read-only conversation never builds the composer, and [dispose] must not
   /// create it from an unmounted ref.
   late final VoiceInputController _voice;
+  late final HushVoiceController _hush;
 
   /// Where [_voice] says it is on, for what waits for a quiet moment.
   late final VoiceInputActiveController _voiceFlag;
@@ -396,7 +399,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     );
   }
 
-  void _reportVoice() => _voiceFlag.set(_voice.active);
+  void _reportVoice() => _voiceFlag.set(_voice.active || _hush.active);
 
   void _switchDraft(String? sessionId) {
     final key = sessionId ?? 'new';
@@ -407,6 +410,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     _syncWait = null;
     _composerToastWait?.cancel();
     if (_voice.active) unawaited(_voice.cancel());
+    if (_hush.active) unawaited(_hush.cancel());
+    _hush.clearUndo();
     _mentions.dismiss();
     _dismissedSlashText = null;
     _saveDraft();
@@ -469,7 +474,21 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
       }
     });
     _voiceFlag = ref.read(voiceInputActiveProvider.notifier);
+    _hush = HushVoiceController(
+      input: _input,
+      settings: () => mounted ? ref.read(hushSettingsProvider) : const HushSettings(),
+      sessionId: () => mounted ? ref.read(currentSessionProvider) : null,
+      fallbackVoice: _voice,
+      onRecognized: () {
+        if (mounted) ref.read(usageStatsProvider.notifier).count(UsageCount.voice);
+      },
+    );
+    ref.read(hushSettingsProvider);
+    ref.listenManual(hushSettingsProvider, (_, _) {
+      if (mounted) setState(() {});
+    });
     _voice.addListener(_reportVoice);
+    _hush.addListener(_reportVoice);
     _draftKey = ref.read(currentSessionProvider) ?? 'new';
     _draftStore = ref.read(draftStoreProvider.notifier);
     // Start reading what earlier sessions still owe before the first send.
@@ -606,6 +625,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     _mentions.dispose();
     _voice.removeListener(_reportVoice);
     _voice.dispose();
+    _hush.removeListener(_reportVoice);
+    _hush.dispose();
     // The page is gone, and its dictation with it.
     final flag = _voiceFlag;
     scheduleMicrotask(() => flag.set(false));
@@ -1556,6 +1577,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     final host = ref.read(activeHostProvider);
     // Dictation gives the microphone back first (what it heard so far goes, as on a draft switch).
     await _voice.cancel();
+    await _hush.cancel();
     if (!mounted || !ownsDraft() || ref.read(activeHostProvider) != host) return;
     final sessionId = ref.read(currentSessionProvider);
     final listed = sessionId == null ? null : ref.read(chatProvider(sessionId)).title;
@@ -2434,6 +2456,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                     onSend: _send,
                                     onSendOptions: chat?.controlReady ?? true ? _sendOptions : null,
                                     voice: _voice,
+                                    hush: _hush,
                                     onKeyEvent: _composerKey,
                                     onContentInserted: connected ? _pasteContent : null,
                                     onStop: _stop,

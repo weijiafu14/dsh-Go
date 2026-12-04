@@ -71,6 +71,17 @@ final class VoiceChannel: NSObject, FlutterStreamHandler {
     case "startRecorder":
       let seconds = min(max(args["maxSeconds"] as? Int ?? 60, 1), 600)
       begin(args, result: result) { RecorderSession(maxSeconds: seconds, emit: $0) }
+    case "startHushStream":
+      let seconds = min(max(args["maxSeconds"] as? Int ?? 300, 1), 600)
+      let gain = Float(min(max((args["preampGain"] as? NSNumber)?.doubleValue ?? 6.0, 1.0), 12.0))
+      begin(args, result: result) { HushStreamSession(maxSeconds: seconds, preampGain: gain, emit: $0) }
+    case "hushDefaultConfig":
+      if let url = Bundle.main.url(forResource: "hush-config", withExtension: "json", subdirectory: "dsh-runtime"),
+         let text = try? String(contentsOf: url, encoding: .utf8) {
+        result(text)
+      } else {
+        result(nil)
+      }
     case "stop":
       guard let session else { return result(nil) }
       session.finish(result)
@@ -367,6 +378,130 @@ private final class RecorderSession: VoiceSession {
     put(UInt32(pcm.count))
     data.append(pcm)
     return data
+  }
+}
+
+// MARK: - Hush streaming PCM capture (measurement mode + soft-clipping preamp)
+
+private final class HushStreamSession: VoiceSession {
+  let audioFailure = 100
+
+  private static let sampleRate = 16_000
+  private static let bytesPerSample = 2
+  private static let frameBytes = 2048 // 1024 samples (~64 ms at 16 kHz)
+
+  private let emit: VoiceEmit
+  private let maxBytes: Int
+  private let preampGain: Float
+  private let microphone = Microphone()
+  private var pending = Data()
+  private var emittedBytes = 0
+  private var over = false
+
+  init(maxSeconds: Int, preampGain: Float, emit: @escaping VoiceEmit) {
+    self.maxBytes = maxSeconds * Self.sampleRate * Self.bytesPerSample
+    self.preampGain = preampGain
+    self.emit = emit
+    microphone.onRevoked = { [weak self] in
+      guard let self, !self.over else { return }
+      self.discard()
+      self.emit(["type": "error", "code": self.audioFailure])
+      self.emit(["type": "end"])
+    }
+  }
+
+  func start() throws {
+    guard
+      let target = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: Double(Self.sampleRate),
+        channels: 1,
+        interleaved: false
+      )
+    else { throw NoMicrophone() }
+    var converter: AVAudioConverter?
+    let gain = preampGain
+    try microphone.start { [weak self] buffer in
+      if converter == nil { converter = AVAudioConverter(from: buffer.format, to: target) }
+      guard let active = converter,
+            let (chunk, level) = Self.convertAndPreamp(buffer, with: active, to: target, preampGain: gain) else { return }
+      onMain { self?.push(chunk, level: level) }
+    }
+  }
+
+  func finish(_ result: @escaping FlutterResult) {
+    microphone.stop()
+    onMain { [self] in
+      if !over && !pending.isEmpty {
+        let tail = pending
+        pending = Data()
+        emit(["type": "hushChunk", "bytes": FlutterStandardTypedData(bytes: tail), "level": 0.0])
+      }
+      over = true
+      result(nil)
+      emit(["type": "end"])
+    }
+  }
+
+  func discard() {
+    over = true
+    microphone.stop()
+    pending = Data()
+  }
+
+  private func push(_ chunk: Data, level: Double) {
+    guard !over else { return }
+    pending.append(chunk)
+    while pending.count >= Self.frameBytes {
+      let frame = pending.prefix(Self.frameBytes)
+      pending.removeFirst(Self.frameBytes)
+      emittedBytes += frame.count
+      emit(["type": "hushChunk", "bytes": FlutterStandardTypedData(bytes: Data(frame)), "level": level])
+      if emittedBytes >= maxBytes {
+        emit(["type": "limit"])
+        return
+      }
+    }
+  }
+
+  private static func convertAndPreamp(
+    _ buffer: AVAudioPCMBuffer,
+    with converter: AVAudioConverter,
+    to target: AVAudioFormat,
+    preampGain: Float
+  ) -> (Data, Double)? {
+    let ratio = target.sampleRate / buffer.format.sampleRate
+    let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1
+    guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
+    var handed = false
+    var failure: NSError?
+    let status = converter.convert(to: out, error: &failure) { _, state in
+      if handed {
+        state.pointee = .noDataNow
+        return nil
+      }
+      handed = true
+      state.pointee = .haveData
+      return buffer
+    }
+    guard status != .error, out.frameLength > 0, let floats = out.floatChannelData?[0] else { return nil }
+    let count = Int(out.frameLength)
+    var rawSq: Float = 0
+    var pcm = Data(count: count * bytesPerSample)
+    pcm.withUnsafeMutableBytes { rawBuf in
+      let int16Ptr = rawBuf.bindMemory(to: Int16.self)
+      for i in 0..<count {
+        let x = floats[i]
+        rawSq += x * x
+        let s: Float = preampGain > 1.0 ? tanhf(x * preampGain) : max(-1.0, min(1.0, x))
+        let scaled = s < 0 ? s * 32768.0 : s * 32767.0
+        int16Ptr[i] = Int16(max(-32768.0, min(32767.0, scaled)))
+      }
+    }
+    let rms = (rawSq / Float(count)).squareRoot()
+    let visualGain: Float = preampGain > 1.0 ? 22.0 : 7.0
+    let level = Double(min(1.0, max(0.0, rms * visualGain)))
+    return (pcm, level)
   }
 }
 
