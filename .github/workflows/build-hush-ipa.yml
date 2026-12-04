@@ -4,6 +4,16 @@ on:
   push:
     branches: ['feat/ios-hush-input']
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'GitHub Actions macOS runner label'
+        required: false
+        default: 'macos-15-intel'
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26
 
 permissions:
   contents: read
@@ -14,7 +24,7 @@ concurrency:
 
 jobs:
   build-ipa:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 90
     defaults:
       run:
@@ -22,7 +32,6 @@ jobs:
     env:
       DSH_IOS_ENGINE_WORK: ${{ github.workspace }}/../engine-work
       FLUTTER_VERSION: 3.47.7
-      FLUTTER_SHA256: dd9da574c3168460550117eb0e8dd0313ae934fabf64a82a6d557fff5fd1422e
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,6 +39,7 @@ jobs:
 
       - name: Select newest Xcode on runner
         run: |
+          uname -a
           ls -d /Applications/Xcode*.app || true
           XCODE_APP="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1 || true)"
           if [ -z "$XCODE_APP" ]; then
@@ -40,10 +50,16 @@ jobs:
 
       - name: Install Flutter
         run: |
-          archive="flutter_macos_arm64_${FLUTTER_VERSION}-stable.zip"
+          if [ "$(uname -m)" = "arm64" ]; then
+            archive="flutter_macos_arm64_${FLUTTER_VERSION}-stable.zip"
+            sha="dd9da574c3168460550117eb0e8dd0313ae934fabf64a82a6d557fff5fd1422e"
+          else
+            archive="flutter_macos_${FLUTTER_VERSION}-stable.zip"
+            sha="17d39b000a5d0681e3f7b61a105a36f6f31dd41ab9073f625fd466f38035f901"
+          fi
           curl -fsSL -o "$RUNNER_TEMP/$archive" \
             "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/$archive"
-          echo "$FLUTTER_SHA256  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+          echo "$sha  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
           unzip -q "$RUNNER_TEMP/$archive" -x 'flutter/bin/cache/artifacts/engine/android-*/*' -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
 
@@ -86,7 +102,7 @@ jobs:
           path: |
             app/ios/Engine/ish-cache
             app/ios/Engine/build/iphoneos/guest
-          key: ${{ runner.os }}-ish-device-${{ hashFiles('tooling/ios/build-ish.sh', 'tooling/ios/build-guest-addon.sh', 'tooling/ios/ish/**') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ish-device-${{ hashFiles('tooling/ios/build-ish.sh', 'tooling/ios/build-guest-addon.sh', 'tooling/ios/ish/**') }}
 
       - name: Install iSH build tools and compile device guest addon
         if: steps.ish-cache.outputs.cache-hit != 'true'
