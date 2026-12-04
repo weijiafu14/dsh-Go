@@ -14,13 +14,12 @@ concurrency:
 
 jobs:
   build-ipa:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 90
     defaults:
       run:
         shell: bash
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
       DSH_IOS_ENGINE_WORK: ${{ github.workspace }}/../engine-work
       FLUTTER_VERSION: 3.47.7
       FLUTTER_SHA256: dd9da574c3168460550117eb0e8dd0313ae934fabf64a82a6d557fff5fd1422e
@@ -28,6 +27,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Select newest Xcode on runner
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          XCODE_APP="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$XCODE_APP" ]; then
+            XCODE_APP="/Applications/Xcode.app"
+          fi
+          echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_APP/Contents/Developer" xcodebuild -version
 
       - name: Install Flutter
         run: |
@@ -54,12 +63,33 @@ jobs:
             test/chat/hush_voice_controller_test.dart
           flutter test test/chat/hush_voice_controller_test.dart
 
+      - name: Restore phone runner native cache
+        id: phone-runner
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: app/ios/PhoneSelfRunnerNative
+          key: ${{ runner.os }}-${{ runner.arch }}-phone-runner-${{ env.DEVELOPER_DIR }}-${{ hashFiles('tooling/ios/phone-self-runner/**', 'tooling/ios/build-phone-self-runner.sh', 'LICENSE') }}
+
+      - name: Use restored phone runner cache
+        if: steps.phone-runner.outputs.cache-hit == 'true'
+        run: echo "DSH_PHONE_SELF_RUNNER_RESTORED=1" >> "$GITHUB_ENV"
+
       - name: Prepare iOS NodeMobile engine
         run: |
           bash tooling/ios/prepare-engine.sh
           ls -la app/ios/Engine
 
+      - name: Restore iSH device guest cache
+        id: ish-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            app/ios/Engine/ish-cache
+            app/ios/Engine/build/iphoneos/guest
+          key: ${{ runner.os }}-ish-device-${{ hashFiles('tooling/ios/build-ish.sh', 'tooling/ios/build-guest-addon.sh', 'tooling/ios/ish/**') }}
+
       - name: Install iSH build tools and compile device guest addon
+        if: steps.ish-cache.outputs.cache-hit != 'true'
         run: |
           brew install llvm lld
           python3 -m venv "$RUNNER_TEMP/ish-tools"

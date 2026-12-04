@@ -48,6 +48,7 @@ final class ContinuedRun {
   }
 
   private func submit() {
+    #if compiler(>=6.2)
     guard #available(iOS 26.0, *), !spent, task == nil, submitted == nil,
       UIApplication.shared.applicationState != .background
     else { return }
@@ -76,8 +77,10 @@ final class ContinuedRun {
       trace("submit-failed-\((error as NSError).code)")
       // The system said no. The engine pauses in the background, as it does without this.
     }
+    #endif
   }
 
+  #if compiler(>=6.2)
   @available(iOS 26.0, *)
   private func started(_ task: BGContinuedProcessingTask) {
     guard wanted, task.identifier == submitted else {
@@ -102,6 +105,7 @@ final class ContinuedRun {
     }
     onChange?(true)
   }
+  #endif
 
   // Bounded, content-free development evidence for actual OS acceptance.
   // Never include tool arguments, endpoints, tokens or conversation identifiers.
