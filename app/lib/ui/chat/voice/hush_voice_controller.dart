@@ -519,7 +519,7 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
       _ws!.sendText(
         jsonEncode({
           'type': 'flush',
-          if (target != null) 'current_draft': target,
+          'current_draft': ?target,
         }),
       );
       _closeTimer?.cancel();
