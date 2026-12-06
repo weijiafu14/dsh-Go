@@ -6,8 +6,10 @@ import 'package:dsh_app/state/hush_settings.dart';
 import 'package:dsh_app/ui/chat/mention/mention_text_controller.dart';
 import 'package:dsh_app/ui/chat/voice/hush_voice_controller.dart';
 import 'package:dsh_app/ui/chat/voice/hush_voice_message.dart';
+import 'package:dsh_app/ui/chat/voice/hush_widgets.dart';
 import 'package:dsh_app/ui/chat/voice/voice_bridge.dart';
-import 'package:flutter/widgets.dart';
+import 'package:dsh_app/ui/shell/drawer_drag.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _FakeAudioSource implements HushAudioSource {
@@ -248,6 +250,93 @@ void main() {
     expect(input.text, '原始草稿');
     expect(audio.cancelled, isTrue);
     expect(sentMessages, isEmpty);
+
+    controller.dispose();
+    input.dispose();
+    await audio.close();
+  });
+
+  test('encodeWave normalizes quiet whisper peaks visibly', () {
+    final wave = HushVoiceMessage.encodeWave(const [0.0, 0.01, 0.04, 0.08, 0.02, 0.0]);
+    final levels = HushVoiceMessage.decodeWave(wave);
+    expect(levels.length, 24);
+    expect(levels.reduce((a, b) => a > b ? a : b), greaterThan(0.8));
+    expect(levels.first, lessThan(0.1));
+  });
+
+  testWidgets('holding HushTriggerKey and sliding left cancels without opening outer drawers', (tester) async {
+    final input = MentionTextController(text: '原始');
+    final audio = _FakeAudioSource();
+    final socket = _FakeSocket();
+    var quickPanelStarted = false;
+    var drawerStarted = false;
+
+    final controller = HushVoiceController(
+      input: input,
+      settings: () => const HushSettings(
+        enabled: true,
+        autoSendOnRelease: true,
+        endpoints: ['ws://127.0.0.1:8765/ws/stream'],
+        loaded: true,
+      ),
+      sessionId: () => 'sess-drawer',
+      onDirectSend: (_) {},
+      audio: audio,
+      connect: (url, token) async => socket,
+      observeLifecycle: false,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: RawGestureDetector(
+            gestures: {
+              DrawerDragRecognizer: GestureRecognizerFactoryWithHandlers<DrawerDragRecognizer>(
+                () => DrawerDragRecognizer(
+                  isOpen: () => false,
+                  onStart: () => drawerStarted = true,
+                  onDelta: (_) {},
+                  onEnd: (_) {},
+                ),
+                (_) {},
+              ),
+              QuickPanelDragRecognizer: GestureRecognizerFactoryWithHandlers<QuickPanelDragRecognizer>(
+                () => QuickPanelDragRecognizer(
+                  isOpen: () => false,
+                  onStart: () => quickPanelStarted = true,
+                  onDelta: (_) {},
+                  onEnd: (_) {},
+                ),
+                (_) {},
+              ),
+            },
+            child: Center(
+              child: HushTriggerKey(hush: controller, hasDraft: true),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final center = tester.getCenter(find.byType(HushTriggerKey));
+    final gesture = await tester.startGesture(center);
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(controller.phase, HushPhase.recording);
+
+    // Move left in small realistic steps past both QuickPanel slop (18px) and cancel threshold (-54px).
+    for (var i = 0; i < 10; i++) {
+      await gesture.moveBy(const Offset(-8, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+
+    expect(quickPanelStarted, isFalse);
+    expect(drawerStarted, isFalse);
+    expect(controller.gestureZone, HushGestureZone.cancel);
+
+    await gesture.up();
+    await tester.pump();
+    expect(controller.phase, HushPhase.idle);
+    expect(audio.cancelled, isTrue);
 
     controller.dispose();
     input.dispose();

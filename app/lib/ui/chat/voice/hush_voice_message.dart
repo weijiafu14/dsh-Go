@@ -34,7 +34,8 @@ class HushVoiceMessage {
     if (samples.isEmpty) {
       return List.filled(barCount, '2').join();
     }
-    final buf = StringBuffer();
+    final peaks = List<double>.filled(barCount, 0.0);
+    var maxPeak = 0.0;
     for (var i = 0; i < barCount; i++) {
       final start = (i * samples.length) ~/ barCount;
       final end = math.max(start + 1, ((i + 1) * samples.length) ~/ barCount);
@@ -42,7 +43,15 @@ class HushVoiceMessage {
       for (var j = start; j < end && j < samples.length; j++) {
         if (samples[j] > peak) peak = samples[j];
       }
-      final nibble = (peak.clamp(0.0, 1.0) * 15).round().clamp(0, 15);
+      peaks[i] = peak.clamp(0.0, 1.0);
+      if (peaks[i] > maxPeak) maxPeak = peaks[i];
+    }
+    // Normalize quiet whispers relative to the clip's own peak (with a floor so silence stays low).
+    final norm = math.max(maxPeak, 0.08);
+    final buf = StringBuffer();
+    for (final p in peaks) {
+      final scaled = math.sqrt((p / norm).clamp(0.0, 1.0));
+      final nibble = (scaled * 15).round().clamp(0, 15);
       buf.write(nibble.toRadixString(16));
     }
     return buf.toString();

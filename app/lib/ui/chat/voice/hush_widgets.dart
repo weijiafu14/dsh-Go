@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 
@@ -62,7 +63,8 @@ class _HushScrollingWaveformState extends State<HushScrollingWaveform> with Sing
   void _onTick(Duration elapsed) {
     if (elapsed - _lastSample < const Duration(milliseconds: 50)) return;
     _lastSample = elapsed;
-    final next = widget.level.value.clamp(0.0, 1.0);
+    final raw = widget.level.value.clamp(0.0, 1.0);
+    final next = raw <= 0.0 ? 0.0 : math.pow(raw, 0.52).toDouble().clamp(0.0, 1.0);
     setState(() {
       _bars
         ..removeAt(0)
@@ -294,12 +296,26 @@ class _HushTriggerKeyState extends State<HushTriggerKey> {
           label: isLocked
               ? (hush.autoSendOnRelease ? '发送气声语音' : '完成气声输入')
               : '按住轻声说话松手发送，上滑落输入框，左滑取消',
-          child: Listener(
+          child: RawGestureDetector(
             behavior: HitTestBehavior.opaque,
-            onPointerDown: _onPointerDown,
-            onPointerMove: _onPointerMove,
-            onPointerUp: _onPointerUp,
-            onPointerCancel: _onPointerCancel,
+            gestures: {
+              _HushHoldGestureRecognizer: GestureRecognizerFactoryWithHandlers<_HushHoldGestureRecognizer>(
+                () => _HushHoldGestureRecognizer(
+                  onDown: _onPointerDown,
+                  onMove: _onPointerMove,
+                  onUp: _onPointerUp,
+                  onCancel: _onPointerCancel,
+                  debugOwner: this,
+                ),
+                (instance) {
+                  instance
+                    ..onDown = _onPointerDown
+                    ..onMove = _onPointerMove
+                    ..onUp = _onPointerUp
+                    ..onCancel = _onPointerCancel;
+                },
+              ),
+            },
             child: AnimatedScale(
               scale: active && !isLocked ? 1.1 : 1.0,
               duration: AppMotion.of(context, AppMotion.quick),
@@ -331,6 +347,67 @@ class _HushTriggerKeyState extends State<HushTriggerKey> {
       },
     );
   }
+}
+
+/// Claims the GestureArena on pointer-down so holding the Hush mic trigger and
+/// sliding left/up/right never opens outer shell drawers or scrolls the chat.
+class _HushHoldGestureRecognizer extends OneSequenceGestureRecognizer {
+  _HushHoldGestureRecognizer({
+    required this.onDown,
+    required this.onMove,
+    required this.onUp,
+    required this.onCancel,
+    super.debugOwner,
+  });
+
+  ValueChanged<PointerDownEvent> onDown;
+  ValueChanged<PointerMoveEvent> onMove;
+  ValueChanged<PointerUpEvent> onUp;
+  ValueChanged<PointerCancelEvent> onCancel;
+
+  int? _pointer;
+
+  @override
+  String get debugDescription => 'hush hold';
+
+  @override
+  void addAllowedPointer(PointerDownEvent event) {
+    if (_pointer != null) return;
+    _pointer = event.pointer;
+    startTrackingPointer(event.pointer, event.transform);
+    resolve(GestureDisposition.accepted);
+    onDown(event);
+  }
+
+  @override
+  void handleEvent(PointerEvent event) {
+    if (event.pointer != _pointer) return;
+    if (event is PointerMoveEvent) {
+      onMove(event);
+    } else if (event is PointerUpEvent) {
+      _pointer = null;
+      stopTrackingPointer(event.pointer);
+      onUp(event);
+    } else if (event is PointerCancelEvent) {
+      _pointer = null;
+      stopTrackingPointer(event.pointer);
+      onCancel(event);
+    }
+  }
+
+  @override
+  void acceptGesture(int pointer) {}
+
+  @override
+  void rejectGesture(int pointer) {
+    if (_pointer == pointer) {
+      _pointer = null;
+      stopTrackingPointer(pointer);
+    }
+  }
+
+  @override
+  void didStopTrackingLastPointer(int pointer) {}
 }
 
 /// Floating gesture-target HUD rendered directly above the composer during hold / locked / refining states.
