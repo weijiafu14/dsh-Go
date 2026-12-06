@@ -226,6 +226,33 @@ void main() {
       expect(relay.connects, 2);
     });
 
+    test('kick recovers from CONNECTION_REPLACED and non-retryable CONNECTION_FAILED on resume', () async {
+      final first = await link.open();
+      relay.onState!(
+        RelayConnectionState.failed,
+        DshRemoteRelayBackend.describe(
+          const remote.RemoteFailure('CONNECTION_REPLACED', 'replaced', retryable: false),
+          '家里的 Mac',
+        ),
+      );
+      expect(link.status.phase, HostLinkPhase.failed);
+      link.kick();
+      expect(relay.reconnected, [first]);
+      expect(link.status.phase, HostLinkPhase.reconnecting);
+
+      relay.onState!(
+        RelayConnectionState.failed,
+        DshRemoteRelayBackend.describe(
+          const remote.RemoteFailure('CONNECTION_FAILED', 'server closed', retryable: false),
+          '家里的 Mac',
+        ),
+      );
+      expect(link.status.phase, HostLinkPhase.failed);
+      link.kick();
+      expect(relay.reconnected, [first, first]);
+      expect(link.status.phase, HostLinkPhase.reconnecting);
+    });
+
     test('a dropped connection still retries on its own', () async {
       relay.connectErrors.add(const HostLinkError(HostLinkErrorKind.unreachable, '暂时不可用', retryable: true));
       final connected = nextStatus(link, (s) => s.isConnected, what: '自动重连');

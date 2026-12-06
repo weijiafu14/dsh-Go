@@ -437,9 +437,18 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
       final client = _client;
       if (client != null && backend.reconnect(client)) return;
       unawaited(open().then((_) {}, onError: (_) {}));
-    } else if (_status.phase == HostLinkPhase.failed && (_status.error?.retryable ?? false)) {
+    } else if (_status.phase == HostLinkPhase.failed && _shouldKickRetry(_status.error)) {
       retry();
     }
+  }
+
+  static bool _shouldKickRetry(HostLinkError? error) {
+    if (error == null) return false;
+    if (error.retryable) return true;
+    return switch (error.diagnosticCode) {
+      HostLinkDiagnosticCode.remoteConnectionFailed || HostLinkDiagnosticCode.remoteConnectionReplaced => true,
+      _ => false,
+    };
   }
 
   /// "重新连接". A client that stopped on a terminal failure (replaced by

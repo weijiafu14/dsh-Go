@@ -98,6 +98,23 @@ void main() {
     expect(native.count('peerConnectionDispose'), 1);
     expect(closed, isEmpty);
   });
+
+  test('sustained ICE disconnected state closes the zombie peer after grace period, unless recovered', () async {
+    final peer = await flutterPeerConnector([], handlers);
+    addTearDown(peer.close);
+
+    // Brief disconnect followed by connected cancels teardown.
+    await native.emitPeer({'event': 'iceConnectionState', 'state': 'disconnected'});
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    await native.emitPeer({'event': 'iceConnectionState', 'state': 'connected'});
+    expect(closed, isEmpty);
+
+    // Sustained disconnect triggers teardown after the 3s grace period.
+    await native.emitPeer({'event': 'iceConnectionState', 'state': 'disconnected'});
+    await Future<void>.delayed(const Duration(milliseconds: 3200));
+    expect(closed, hasLength(1));
+    expect(closed.single, contains('disconnected'));
+  });
 }
 
 class _NativePeer {

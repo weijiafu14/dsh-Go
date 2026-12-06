@@ -180,7 +180,8 @@ class DshRemoteRelayBackend implements RelayBackend, RelayNetworkBackend, RelayP
   }
 
   @override
-  Future<bool> probe(DshClient client) => client.remoteCarrier?.probe() ?? Future.value(true);
+  Future<bool> probe(DshClient client) =>
+      client.remoteCarrier?.probe(timeout: const Duration(seconds: 4)) ?? Future.value(true);
 
   @override
   RelayPath? pathOf(DshClient client) {

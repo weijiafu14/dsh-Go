@@ -61,7 +61,10 @@ jobs:
           cd app
           flutter pub get --enforce-lockfile
           flutter gen-l10n
-          flutter test test/chat/hush_voice_controller_test.dart
+          flutter test test/chat/hush_voice_controller_test.dart \
+            test/remote/relay_backend_test.dart \
+            test/remote/webrtc_peer_cleanup_test.dart \
+            test/remote/network_resume_path_test.dart
 
   build-ipa:
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
@@ -111,6 +114,10 @@ jobs:
           flutter pub get --enforce-lockfile
           flutter gen-l10n
           flutter analyze lib/state/hush_settings.dart \
+            lib/state/chat_state.dart \
+            lib/remote/relay/webrtc_peer.dart \
+            lib/remote/relay/dsh_remote_backend.dart \
+            lib/remote/relay/relay_backend.dart \
             lib/ui/chat/voice/hush_voice_controller.dart \
             lib/ui/chat/voice/hush_voice_message.dart \
             lib/ui/chat/voice/hush_widgets.dart \
@@ -118,7 +125,9 @@ jobs:
             lib/ui/chat/composer.dart \
             lib/ui/chat/chat_screen.dart \
             lib/ui/settings/voice_settings_page.dart \
-            test/chat/hush_voice_controller_test.dart
+            test/chat/hush_voice_controller_test.dart \
+            test/remote/relay_backend_test.dart \
+            test/remote/webrtc_peer_cleanup_test.dart
 
       - name: Restore phone runner native cache
         id: phone-runner

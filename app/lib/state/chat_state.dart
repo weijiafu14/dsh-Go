@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:dsh_client/dsh_client.dart';
+import 'package:dsh_remote/dsh_remote.dart' show RemoteDshClient;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../diagnostics/app_error_log.dart';
@@ -767,7 +768,16 @@ class ChatController extends Notifier<ChatState> {
     state = state.copyWith(resyncing: true);
     _listen(client, ref.read(runPulseProvider(sessionId)));
     final listener = _listenOwner;
-    if (client.mux.state != DshConnectionState.connected) client.mux.reconnect();
+    final remote = client.remoteCarrier;
+    if (client.mux.state != DshConnectionState.connected) {
+      if (remote != null) {
+        remote.reconnect();
+      } else {
+        client.mux.reconnect();
+      }
+    } else if (remote != null) {
+      unawaited(remote.probe(timeout: const Duration(seconds: 3)).then((_) {}, onError: (_) {}));
+    }
     final ready = _syncReady.future;
     return _resyncFuture = (() async {
       try {

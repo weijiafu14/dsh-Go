@@ -45,6 +45,8 @@ Future<void> _initializeWebRtc() async {
 }
 
 class _FlutterPeer implements remote.RemotePeerConnection {
+  static const _disconnectedGrace = Duration(seconds: 3);
+
   _FlutterPeer(this._pc, this._handlers) {
     _pc
       ..onIceCandidate = (candidate) {
@@ -56,12 +58,21 @@ class _FlutterPeer implements remote.RemotePeerConnection {
         if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
             state == RTCPeerConnectionState.RTCPeerConnectionStateClosed) {
           _end('connection ${state.name}');
+        } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
+          _scheduleDisconnectedClose('connection disconnected timeout');
+        } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+          _cancelDisconnectedClose();
         }
       }
       ..onIceConnectionState = (state) {
         if (state == RTCIceConnectionState.RTCIceConnectionStateFailed ||
             state == RTCIceConnectionState.RTCIceConnectionStateClosed) {
           _end('ICE ${state.name}');
+        } else if (state == RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
+          _scheduleDisconnectedClose('ICE disconnected timeout');
+        } else if (state == RTCIceConnectionState.RTCIceConnectionStateConnected ||
+            state == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
+          _cancelDisconnectedClose();
         }
       };
   }
@@ -69,12 +80,27 @@ class _FlutterPeer implements remote.RemotePeerConnection {
   final RTCPeerConnection _pc;
   final remote.RemotePeerHandlers _handlers;
   RTCDataChannel? _channel;
+  Timer? _disconnectTimer;
   bool _closed = false;
   Future<void>? _releasing;
+
+  void _scheduleDisconnectedClose(String reason) {
+    if (_closed || _disconnectTimer != null) return;
+    _disconnectTimer = Timer(_disconnectedGrace, () {
+      _disconnectTimer = null;
+      if (!_closed) _end(reason);
+    });
+  }
+
+  void _cancelDisconnectedClose() {
+    _disconnectTimer?.cancel();
+    _disconnectTimer = null;
+  }
 
   void _end(String reason) {
     if (_closed) return;
     _closed = true;
+    _cancelDisconnectedClose();
     unawaited(_release());
     _handlers.onClosed(reason);
   }
@@ -141,6 +167,7 @@ class _FlutterPeer implements remote.RemotePeerConnection {
   @override
   Future<void> close() {
     _closed = true;
+    _cancelDisconnectedClose();
     return _release();
   }
 
