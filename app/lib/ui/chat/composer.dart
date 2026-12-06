@@ -528,7 +528,6 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
             valueListenable: _draftEmpty,
             builder: (_, isEmpty, _) => HushStatusStrip(hush: hush, hasDraft: !isEmpty),
           ),
-        if (hush != null) HushUndoBanner(hush: hush),
         PetPerch(
           kind: PerchKind.composer,
           child: _ComposerGlass(
@@ -553,9 +552,7 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
                 final emptySend = empty && widget.sendWhenEmpty && !showStop && !showMic && !showHushAsPrimary && !anyVoiceActive;
                 final waiting = widget.waiting || widget.waitHint != null;
                 final hint = hushActive
-                    ? (hush!.voiceMode == HushVoiceMode.edit
-                        ? '轻声说出修改要求…'
-                        : (hush.whisperMode ? '正在轻声听写…' : l10n.chatListeningEllipsis))
+                    ? (hush!.whisperMode ? '正在轻声听写…' : l10n.chatListeningEllipsis)
                     : switch (phase) {
                         VoicePhase.listening => l10n.chatListeningEllipsis,
                         VoicePhase.transcribing => l10n.chatTranscribingEllipsis,

@@ -112,7 +112,9 @@ jobs:
           flutter gen-l10n
           flutter analyze lib/state/hush_settings.dart \
             lib/ui/chat/voice/hush_voice_controller.dart \
+            lib/ui/chat/voice/hush_voice_message.dart \
             lib/ui/chat/voice/hush_widgets.dart \
+            lib/ui/chat/widgets/user_bubble.dart \
             lib/ui/chat/composer.dart \
             lib/ui/chat/chat_screen.dart \
             lib/ui/settings/voice_settings_page.dart \

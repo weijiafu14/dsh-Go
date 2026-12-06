@@ -5,11 +5,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// Persistent settings for Hush quiet streaming voice input and in-place editing.
+/// Persistent settings for Hush quiet streaming voice input and direct-send.
 class HushSettings {
   const HushSettings({
     this.enabled = false,
     this.whisperMode = true,
+    this.autoSendOnRelease = true,
     this.endpoints = const [],
     this.token = '',
     this.loaded = false,
@@ -19,6 +20,10 @@ class HushSettings {
 
   /// True for Hush mode (6x tanh preamp + high-band whisper VAD); false for normal mic.
   final bool whisperMode;
+
+  /// True: releasing hold sends the Hush voice message immediately (slide up to keep in input).
+  /// False: releasing hold places text in input without sending (slide up to send immediately).
+  final bool autoSendOnRelease;
 
   /// Ordered WebSocket URLs to try (e.g. LAN IP first, mDNS or Tailscale fallback).
   final List<String> endpoints;
@@ -39,12 +44,14 @@ class HushSettings {
   HushSettings copyWith({
     bool? enabled,
     bool? whisperMode,
+    bool? autoSendOnRelease,
     List<String>? endpoints,
     String? token,
     bool? loaded,
   }) => HushSettings(
     enabled: enabled ?? this.enabled,
     whisperMode: whisperMode ?? this.whisperMode,
+    autoSendOnRelease: autoSendOnRelease ?? this.autoSendOnRelease,
     endpoints: endpoints ?? this.endpoints,
     token: token ?? this.token,
     loaded: loaded ?? this.loaded,
@@ -71,6 +78,7 @@ class HushSettingsController extends Notifier<HushSettings> {
   static const _methods = MethodChannel('dsh/voice');
   static const keyEnabled = 'hush_voice_enabled';
   static const keyWhisper = 'hush_voice_whisper_mode';
+  static const keyAutoSend = 'hush_voice_auto_send';
   static const keyEndpoints = 'hush_voice_endpoints';
   static const keyToken = 'hush_voice_token';
 
@@ -103,10 +111,12 @@ class HushSettingsController extends Notifier<HushSettings> {
       final token = storedToken.isNotEmpty ? storedToken : (bundled?.token ?? '');
       final enabled = prefs.getBool(keyEnabled) ?? (bundled?.enabled ?? endpoints.isNotEmpty);
       final whisperMode = prefs.getBool(keyWhisper) ?? (bundled?.whisperMode ?? true);
+      final autoSendOnRelease = prefs.getBool(keyAutoSend) ?? (bundled?.autoSendOnRelease ?? true);
 
       state = HushSettings(
         enabled: enabled,
         whisperMode: whisperMode,
+        autoSendOnRelease: autoSendOnRelease,
         endpoints: endpoints,
         token: token,
         loaded: true,
@@ -131,6 +141,7 @@ class HushSettingsController extends Notifier<HushSettings> {
       return HushSettings(
         enabled: map['enabled'] is bool ? map['enabled'] as bool : endpoints.isNotEmpty,
         whisperMode: map['whisperMode'] is bool ? map['whisperMode'] as bool : true,
+        autoSendOnRelease: map['autoSendOnRelease'] is bool ? map['autoSendOnRelease'] as bool : true,
         endpoints: normalizeEndpoints(endpoints),
         token: map['token'] is String ? (map['token'] as String).trim() : '',
         loaded: true,
@@ -184,6 +195,14 @@ class HushSettingsController extends Notifier<HushSettings> {
     state = state.copyWith(whisperMode: value);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(keyWhisper, value);
+  }
+
+  Future<void> setAutoSendOnRelease(bool value) async {
+    await _loaded;
+    if (!ref.mounted) return;
+    state = state.copyWith(autoSendOnRelease: value);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(keyAutoSend, value);
   }
 
   Future<void> setEndpoints(List<String> rawEndpoints) async {

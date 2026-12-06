@@ -115,6 +115,7 @@ import 'slash_palette.dart';
 import 'trajectory_sheet.dart';
 import 'usage_sheet.dart';
 import 'voice/hush_voice_controller.dart';
+import 'voice/hush_voice_message.dart';
 import 'voice/voice_controller.dart';
 import 'widgets/activity_strip.dart';
 import 'widgets/attachments.dart';
@@ -411,7 +412,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     _composerToastWait?.cancel();
     if (_voice.active) unawaited(_voice.cancel());
     if (_hush.active) unawaited(_hush.cancel());
-    _hush.clearUndo();
     _mentions.dismiss();
     _dismissedSlashText = null;
     _saveDraft();
@@ -479,6 +479,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
       settings: () => mounted ? ref.read(hushSettingsProvider) : const HushSettings(),
       sessionId: () => mounted ? ref.read(currentSessionProvider) : null,
       fallbackVoice: _voice,
+      onDirectSend: (wireText) {
+        if (mounted) unawaited(_send(directText: wireText));
+      },
       onRecognized: () {
         if (mounted) ref.read(usageStatsProvider.notifier).count(UsageCount.voice);
       },
@@ -771,15 +774,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     }
   }
 
-  Future<void> _send({SendMode mode = SendMode.now}) async {
+  Future<void> _send({SendMode mode = SendMode.now, String? directText}) async {
     // The `@` picker is open on a typed name: sending picks its marked row.
-    if (_mentions.pickHighlighted()) return;
-    final typed = _input.text.trim();
+    if (directText == null && _mentions.pickHighlighted()) return;
+    final rawTyped = (directText ?? _input.text).trim();
     final drafts = _drafts;
-    if ((typed.isEmpty && drafts.isEmpty) || _creating != null || _syncWait != null) return;
+    if ((rawTyped.isEmpty && drafts.isEmpty) || _creating != null || _syncWait != null) return;
     // Generation mode: an ordinary message whose first line is the
     // parameter header (media-generation §8, revision of 2026-10-28).
     final generate = ref.read(generateModeProvider).byKey[_draftKey];
+    final typed = generate != null && directText != null
+        ? (HushVoiceMessage.parse(rawTyped)?.transcript ?? rawTyped)
+        : rawTyped;
     if (generate != null && !_generateReady(generate, typed, drafts)) return;
     final client = ref.read(activeConnectionProvider).value?.client;
     if (client == null) return;
@@ -833,7 +839,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
         final ready = await chat.waitForSync(isCurrent: current);
         if (!ready ||
             !current() ||
-            _input.text.trim() != typed ||
+            (directText == null && _input.text.trim() != typed) ||
             !identical(_drafts, drafts) ||
             ref.read(composerQuoteProvider)[sessionId] != quote) {
           return;
@@ -846,7 +852,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     // even when the session's baseline is already available on return.
     if (!ownsDraft() ||
         _draftKey != sessionId ||
-        _input.text.trim() != typed ||
+        (directText == null && _input.text.trim() != typed) ||
         !identical(_drafts, drafts) ||
         ref.read(composerQuoteProvider)[sessionId] != quote) {
       return;

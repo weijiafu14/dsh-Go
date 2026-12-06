@@ -10,14 +10,17 @@ import '../../../feel/feel.dart';
 import '../../../state/hush_settings.dart';
 import '../../../voice/voice_platform_events.dart';
 import '../mention/mention_text_controller.dart';
+import 'hush_voice_message.dart';
 import 'voice_bridge.dart';
 import 'voice_controller.dart';
 
 enum HushPhase { idle, recording, refining }
 
-enum HushVoiceMode { dictate, edit }
-
-enum HushGestureZone { dictate, edit, cancel }
+/// Gesture target while holding the Hush mic trigger:
+/// - [send]: release to flush and send directly as a Hush voice message.
+/// - [keepInInput]: release to flush and keep clean transcript in the input field.
+/// - [cancel]: release to discard and restore pre-hold draft.
+enum HushGestureZone { send, keepInInput, cancel }
 
 class HushAudioFrame {
   const HushAudioFrame({required this.bytes, required this.level});
@@ -169,14 +172,19 @@ Future<HushSocket> defaultHushSocketConnector(String url, String token) async {
   return _IoHushSocket(ws);
 }
 
-/// Mobile controller mirroring `hush-input/client.js` streaming dictation, live
-/// shift/slide-to-edit, hands-free lock, undo snapshot, and offline fallback.
+/// Mobile quiet-voice controller:
+/// - Hold & speak -> Release sends immediately with waveform + toneless pinyin + homophone tolerance
+/// - Slide up -> Release keeps clean transcript in input box without sending
+/// - Slide left -> Cancel and restore pre-hold draft
+/// - Quick tap -> Hands-free locked dictation with Cancel / Keep-in-Input / Send controls
+/// - Auto-falls back to on-device phone voice if Mac Hush server is unreachable.
 class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
   HushVoiceController({
     required this.input,
     required this.settings,
     required this.sessionId,
     this.fallbackVoice,
+    this.onDirectSend,
     HushAudioSource? audio,
     HushSocketConnector? connect,
     this.onMessage,
@@ -187,13 +195,15 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
        _connect = connect ?? defaultHushSocketConnector,
        _observing = observeLifecycle {
     if (_observing) WidgetsBinding.instance.addObserver(this);
-    input.addListener(_onInputChanged);
   }
 
   final TextEditingController input;
   final HushSettings Function() settings;
   final String? Function() sessionId;
   final VoiceInputController? fallbackVoice;
+
+  /// Called on release when direct-send is selected; receives formatted [HushVoiceMessage] text.
+  final void Function(String wireText)? onDirectSend;
   final HushAudioSource _audio;
   final bool _ownsAudio;
   final HushSocketConnector _connect;
@@ -205,18 +215,11 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
   final ValueNotifier<double> level = ValueNotifier<double>(0);
 
   HushPhase _phase = HushPhase.idle;
-  HushVoiceMode _voiceMode = HushVoiceMode.dictate;
-  HushGestureZone _gestureZone = HushGestureZone.dictate;
+  HushGestureZone _gestureZone = HushGestureZone.send;
   bool _lockedHandsFree = false;
-  bool _editInFlight = false;
-  String _editPreview = '';
-  String? _undoDraft;
-  String? _lastSummary;
-  Timer? _undoTimer;
   Timer? _closeTimer;
 
   bool _disposed = false;
-  bool _internalWrite = false;
   int _generation = 0;
 
   // Per-hold state
@@ -227,50 +230,24 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
   String _baseSnapshot = '';
   int _anchorStart = 0;
   int _activeLen = 0;
-  String _editTargetSnapshot = '';
+  DateTime? _recordStart;
+  final List<double> _waveSamples = [];
+  final List<String> _pinyinParts = [];
   bool _stopping = false;
   bool _pendingRelease = false;
+  bool _pendingDirectSend = false;
   bool _pendingLock = false;
-  bool _pendingEdit = false;
   bool _connecting = false;
 
   HushPhase get phase => _phase;
-  HushVoiceMode get voiceMode => _voiceMode;
   HushGestureZone get gestureZone => _gestureZone;
   bool get lockedHandsFree => _lockedHandsFree;
-  bool get editInFlight => _editInFlight;
-  String get editPreview => _editPreview;
-  String? get undoDraft => _undoDraft;
-  String? get lastSummary => _lastSummary;
   bool get active => _phase != HushPhase.idle;
   bool get available => settings().usable;
   bool get whisperMode => settings().whisperMode;
+  bool get autoSendOnRelease => settings().autoSendOnRelease && onDirectSend != null;
 
-  void _onInputChanged() {
-    if (_internalWrite) return;
-    // Manual user typing clears stale Undo chip so undo never clobbers fresh edits.
-    if (_undoDraft != null && !active) {
-      clearUndo();
-    }
-  }
-
-  void clearUndo() {
-    _undoTimer?.cancel();
-    _undoTimer = null;
-    if (_undoDraft != null || _lastSummary != null) {
-      _undoDraft = null;
-      _lastSummary = null;
-      _notify();
-    }
-  }
-
-  void undoLastEdit() {
-    final prev = _undoDraft;
-    if (prev == null) return;
-    clearUndo();
-    _setDraftText(prev, caret: prev.length, provisionalStart: 0, provisionalEnd: 0);
-    Feel.tick();
-  }
+  HushGestureZone get defaultZone => autoSendOnRelease ? HushGestureZone.send : HushGestureZone.keepInInput;
 
   void setGestureZone(HushGestureZone zone) {
     if (_gestureZone == zone) return;
@@ -279,7 +256,7 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   /// Begin a push-to-talk hold (also the entry point before a quick-tap promotes to hands-free lock).
-  Future<void> beginHold({HushVoiceMode initialMode = HushVoiceMode.dictate}) async {
+  Future<void> beginHold() async {
     if (_disposed || active || _connecting) return;
     final cfg = settings();
     if (!cfg.usable) {
@@ -288,27 +265,22 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     final existing = input.text;
-    final mode = initialMode == HushVoiceMode.edit && existing.trim().isNotEmpty
-        ? HushVoiceMode.edit
-        : HushVoiceMode.dictate;
-
     final gen = ++_generation;
     _connecting = true;
     _stopping = false;
     _pendingRelease = false;
+    _pendingDirectSend = false;
     _pendingLock = false;
-    _pendingEdit = false;
     _lockedHandsFree = false;
-    _editInFlight = false;
-    _editPreview = '';
-    _voiceMode = mode;
-    _gestureZone = mode == HushVoiceMode.edit ? HushGestureZone.edit : HushGestureZone.dictate;
+    _gestureZone = defaultZone;
     _phase = HushPhase.recording;
     _baseSnapshot = existing;
     final sel = input.selection;
     _anchorStart = sel.isValid && sel.start >= 0 ? sel.start.clamp(0, existing.length) : existing.length;
     _activeLen = 0;
-    _editTargetSnapshot = existing;
+    _recordStart = DateTime.now();
+    _waveSamples.clear();
+    _pinyinParts.clear();
     _notify();
 
     // 1. Ensure mic permission
@@ -361,23 +333,21 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
       },
       onDone: () {
         if (!_isGen(gen)) return;
-        _teardown(restoreDraft: false);
+        _finalizeAfterFlush();
       },
     );
 
-    // 3. Send initial session & DSP config (matching hush-input/client.js protocol)
-    final effectiveMode = _pendingEdit && existing.trim().isNotEmpty ? HushVoiceMode.edit : _voiceMode;
-    _voiceMode = effectiveMode;
+    // 3. Send initial session & DSP config (fast 0.55s first draft for snappy feedback)
     ws.sendText(
       jsonEncode({
         'type': 'config',
         'session_id': sessionId() ?? '',
         'dsp_mode': cfg.dspMode,
-        'mode': effectiveMode == HushVoiceMode.edit ? 'edit' : 'dictate',
+        'mode': 'dictate',
         'edit_target_draft': existing,
         'confirmed_text': existing.length > 500 ? existing.substring(existing.length - 500) : existing,
-        'silence_sec': 0.90,
-        'first_draft_sec': 0.90,
+        'silence_sec': 0.85,
+        'first_draft_sec': 0.55,
       }),
     );
 
@@ -385,6 +355,9 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
     _frameSub = _audio.frames.listen((frame) {
       if (!_isGen(gen) || _stopping) return;
       level.value = frame.level;
+      if (_waveSamples.length < 4096) {
+        _waveSamples.add(frame.level);
+      }
       _ws?.sendBytes(frame.bytes);
     });
     _errSub = _audio.errors.listen((code) {
@@ -421,8 +394,9 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
       _notify();
     }
     if (_pendingRelease) {
+      final send = _pendingDirectSend;
       _pendingRelease = false;
-      await finishHold();
+      await finishHold(directSend: send);
     }
   }
 
@@ -435,99 +409,40 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
     }
     if (!_lockedHandsFree) {
       _lockedHandsFree = true;
-      _gestureZone = HushGestureZone.dictate;
+      _gestureZone = defaultZone;
       Feel.tick();
       _notify();
     }
   }
 
-  /// Enter Agentic Edit Mode (slide up into Indigo zone OR hold left-hand ✦ button).
-  void enterEditMode() {
-    if (!active || _stopping || _editInFlight || _voiceMode == HushVoiceMode.edit) return;
-    final cleanDraft = _cleanDraftText();
-    if (cleanDraft.trim().isEmpty) {
-      onMessage?.call(const VoiceMessage('输入框为空，先轻声说几句再改稿'));
-      return;
-    }
-    if (_connecting) {
-      _pendingEdit = true;
-      _voiceMode = HushVoiceMode.edit;
-      _gestureZone = HushGestureZone.edit;
-      Feel.tick();
-      _notify();
-      return;
-    }
-
-    // Clear any tentative uncommitted dictation span before capturing edit target
-    if (_activeLen > 0) {
-      _writeActiveSpan('', commit: false, lockedLen: 0);
-    }
-    _clearProvisional();
-    _voiceMode = HushVoiceMode.edit;
-    _gestureZone = HushGestureZone.edit;
-    _editTargetSnapshot = _cleanDraftText();
-    _editPreview = '';
-    Feel.tick();
-    _notify();
-
-    _ws?.sendText(
-      jsonEncode({
-        'type': 'switch_mode',
-        'mode': 'edit',
-        'current_draft': _editTargetSnapshot,
-      }),
-    );
-  }
-
-  /// Apply the spoken edit instruction in-place and seamlessly resume dictation
-  /// (slide thumb back down to bottom OR release left-hand ✦ button while still dictating).
-  void commitEditAndContinue() {
-    if (!active || _stopping || _voiceMode != HushVoiceMode.edit || _editInFlight) return;
-    final target = input.text.isNotEmpty ? input.text : _editTargetSnapshot;
-    _editInFlight = true;
-    _gestureZone = HushGestureZone.dictate;
-    Feel.tick();
-    _notify();
-
-    if (_ws != null) {
-      _ws!.sendText(jsonEncode({'type': 'commit_edit', 'current_draft': target}));
-    } else {
-      _editInFlight = false;
-      _voiceMode = HushVoiceMode.dictate;
-      _notify();
-    }
-  }
-
-  /// Finalize current dictation or edit and return to idle.
-  Future<void> finishHold() async {
+  /// Finalize current dictation:
+  /// - [directSend] = true: flush ASR, wrap as [HushVoiceMessage], and invoke [onDirectSend].
+  /// - [directSend] = false: flush ASR and leave clean transcript in [input].
+  Future<void> finishHold({bool? directSend}) async {
     if (!active || _stopping) return;
+    final wantSend = (directSend ?? autoSendOnRelease) && onDirectSend != null;
     if (_connecting) {
       _pendingRelease = true;
+      _pendingDirectSend = wantSend;
       return;
     }
     _stopping = true;
+    _pendingDirectSend = wantSend;
     _lockedHandsFree = false;
     await _stopMicOnly();
     _clearProvisional();
 
-    final waitingEdit = _voiceMode == HushVoiceMode.edit || _editInFlight;
-    final target = waitingEdit ? (input.text.isNotEmpty ? input.text : _editTargetSnapshot) : null;
     _phase = HushPhase.refining;
     _notify();
 
     if (_ws != null) {
-      _ws!.sendText(
-        jsonEncode({
-          'type': 'flush',
-          'current_draft': ?target,
-        }),
-      );
+      _ws!.sendText(jsonEncode({'type': 'flush'}));
       _closeTimer?.cancel();
-      _closeTimer = Timer(Duration(seconds: waitingEdit ? 35 : 8), () {
-        if (!_disposed && active) _teardown(restoreDraft: false);
+      _closeTimer = Timer(const Duration(seconds: 8), () {
+        if (!_disposed && active) _finalizeAfterFlush();
       });
     } else {
-      _teardown(restoreDraft: false);
+      _finalizeAfterFlush();
     }
   }
 
@@ -551,64 +466,26 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
 
     switch (msg['type']) {
       case 'draft':
-        if (msg['mode'] == 'edit') return;
         final text = (msg['text'] as String?) ?? '';
         final lockedLen = ((msg['locked_len'] as num?) ?? 0).toInt().clamp(0, text.length);
         if (text.isNotEmpty) {
           _writeActiveSpan(text, commit: false, lockedLen: lockedLen);
         }
 
-      case 'agent_start':
-        if (msg['mode'] == 'edit') {
-          _editInFlight = true;
-          _editPreview = (msg['draft'] as String?) ?? '';
-          _clearProvisional();
-          _notify();
-        }
-
       case 'agent_result':
         final result = msg['result'];
         final text = (result is Map ? (result['text'] as String?) : null) ?? '';
-        if (text.isNotEmpty && _voiceMode != HushVoiceMode.edit && !_editInFlight) {
+        final pinyin = (msg['pinyin'] as String?)?.trim() ?? '';
+        if (text.isNotEmpty) {
           _writeActiveSpan(text, commit: true, lockedLen: text.length);
+          if (pinyin.isNotEmpty) _pinyinParts.add(pinyin);
           onRecognized?.call();
         } else if (_activeLen > 0) {
           _writeActiveSpan('', commit: false, lockedLen: 0);
         }
 
-      case 'edit_result':
-        final prevDraft = input.text;
-        final nextDraft = (msg['text'] as String?) ?? prevDraft;
-        final changed = msg['changed'] == true && nextDraft != prevDraft;
-        final summary = (msg['summary'] as String?)?.trim();
-        _editInFlight = false;
-        _editPreview = '';
-        if (changed) {
-          _saveUndo(prevDraft, summary: summary ?? '已按上下文改稿');
-          _setDraftText(nextDraft, caret: nextDraft.length, provisionalStart: 0, provisionalEnd: 0);
-          _anchorStart = nextDraft.length;
-          _activeLen = 0;
-          _editTargetSnapshot = nextDraft;
-          Feel.tick();
-          onRecognized?.call();
-        } else if (summary != null && summary.isNotEmpty) {
-          onMessage?.call(VoiceMessage(summary));
-        }
-        _notify();
-
-      case 'mode_switched':
-        final modeStr = msg['mode'] as String?;
-        if (modeStr == 'edit') {
-          _voiceMode = HushVoiceMode.edit;
-        } else {
-          _voiceMode = HushVoiceMode.dictate;
-          _editInFlight = false;
-          _editPreview = '';
-        }
-        _notify();
-
       case 'flush_done':
-        _teardown(restoreDraft: false);
+        _finalizeAfterFlush();
 
       case 'error':
         final errText = (msg['message'] as String?)?.trim() ?? '语音识别失败';
@@ -617,12 +494,26 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  String _cleanDraftText() {
-    final text = input.text;
-    if (_activeLen > 0 && _anchorStart >= 0 && _anchorStart + _activeLen <= text.length) {
-      return text.substring(0, _anchorStart) + text.substring(_anchorStart + _activeLen);
+  void _finalizeAfterFlush() {
+    final shouldSend = _pendingDirectSend && onDirectSend != null;
+    final transcript = input.text.trim();
+    final elapsed = _recordStart == null ? Duration.zero : DateTime.now().difference(_recordStart!);
+    final samples = List<double>.of(_waveSamples);
+    final pinyin = _pinyinParts.join(' ').trim();
+
+    _teardown(restoreDraft: false);
+
+    if (shouldSend && transcript.isNotEmpty) {
+      final wireText = HushVoiceMessage.format(
+        transcript: transcript,
+        duration: elapsed,
+        waveSamples: samples,
+        pinyin: pinyin,
+      );
+      if (wireText.isNotEmpty) {
+        onDirectSend!(wireText);
+      }
     }
-    return text;
   }
 
   void _writeActiveSpan(String newText, {required bool commit, required int lockedLen}) {
@@ -651,24 +542,19 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
     required int provisionalStart,
     required int provisionalEnd,
   }) {
-    _internalWrite = true;
-    try {
-      final mentions = input;
-      if (mentions is MentionTextController) {
-        mentions.provisional = TextRange.empty;
-      }
-      input.value = TextEditingValue(
-        text: text,
-        selection: TextSelection.collapsed(offset: caret.clamp(0, text.length)),
+    final mentions = input;
+    if (mentions is MentionTextController) {
+      mentions.provisional = TextRange.empty;
+    }
+    input.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: caret.clamp(0, text.length)),
+    );
+    if (mentions is MentionTextController && provisionalEnd > provisionalStart) {
+      mentions.provisional = TextRange(
+        start: provisionalStart.clamp(0, text.length),
+        end: provisionalEnd.clamp(0, text.length),
       );
-      if (mentions is MentionTextController && provisionalEnd > provisionalStart) {
-        mentions.provisional = TextRange(
-          start: provisionalStart.clamp(0, text.length),
-          end: provisionalEnd.clamp(0, text.length),
-        );
-      }
-    } finally {
-      _internalWrite = false;
     }
   }
 
@@ -677,13 +563,6 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
     if (mentions is MentionTextController) {
       mentions.provisional = TextRange.empty;
     }
-  }
-
-  void _saveUndo(String previousDraft, {required String summary}) {
-    _undoTimer?.cancel();
-    _undoDraft = previousDraft;
-    _lastSummary = summary;
-    _undoTimer = Timer(const Duration(seconds: 7), clearUndo);
   }
 
   Future<void> _stopMicOnly() async {
@@ -700,8 +579,8 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
     _connecting = false;
     _stopping = false;
     _pendingRelease = false;
+    _pendingDirectSend = false;
     _pendingLock = false;
-    _pendingEdit = false;
     _closeTimer?.cancel();
     _closeTimer = null;
 
@@ -727,12 +606,12 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
     _connecting = false;
     _stopping = false;
     _lockedHandsFree = false;
-    _editInFlight = false;
-    _editPreview = '';
-    _voiceMode = HushVoiceMode.dictate;
-    _gestureZone = HushGestureZone.dictate;
+    _gestureZone = defaultZone;
     _phase = HushPhase.idle;
     _activeLen = 0;
+    _recordStart = null;
+    _waveSamples.clear();
+    _pinyinParts.clear();
     level.value = 0;
     _notify();
   }
@@ -755,8 +634,6 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
   @override
   void dispose() {
     _disposed = true;
-    input.removeListener(_onInputChanged);
-    _undoTimer?.cancel();
     _closeTimer?.cancel();
     _teardown(restoreDraft: false);
     if (_ownsAudio && _audio is MethodChannelHushAudioSource) {

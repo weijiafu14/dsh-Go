@@ -852,7 +852,7 @@ class _HushVoiceSectionState extends ConsumerState<_HushVoiceSection> {
 
     return SettingsSection(
       title: 'Hush 气声输入',
-      footer: const Text('按住麦克风轻声说话，上滑进入靛蓝改稿区（滑回继续听写），左滑取消，轻点锁定免按住。连不上 Mac 时自动降级本机语音。'),
+      footer: const Text('按住麦克风轻声说话，松手直接附带波形与气声容错提示发送；上滑落入输入框（不发送），左滑取消，轻点锁定免按住。连不上 Mac 时自动降级本机语音。'),
       children: [
         SettingsSwitchTile(
           key: const ValueKey('hush-voice-enabled'),
@@ -860,6 +860,13 @@ class _HushVoiceSectionState extends ConsumerState<_HushVoiceSection> {
           subtitle: s.configured ? '已配置 ${s.endpoints.length} 个服务地址' : '需填写 Mac hush-input 服务地址',
           value: s.enabled,
           onChanged: (v) => unawaited(notifier.setEnabled(v)),
+        ),
+        SettingsSwitchTile(
+          key: const ValueKey('hush-auto-send'),
+          title: '松手直接发送（免改稿）',
+          subtitle: s.autoSendOnRelease ? '松手立即直发，上滑改为落入输入框' : '松手仅落入输入框，上滑改为直接发送',
+          value: s.autoSendOnRelease,
+          onChanged: (v) => unawaited(notifier.setAutoSendOnRelease(v)),
         ),
         SettingsSwitchTile(
           key: const ValueKey('hush-whisper-mode'),

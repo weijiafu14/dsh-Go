@@ -4,7 +4,7 @@
 
 import 'package:flutter/material.dart';
 
-import '../../../state/composer_quote.dart' show splitQuote;
+import '../../../state/composer_quote.dart' show splitQuote, withQuote;
 import '../../common/expand_reveal.dart';
 import '../../theme/app_icons.dart';
 import '../../theme/theme.dart';
@@ -12,6 +12,7 @@ import '../media/generate_header.dart';
 import '../media/media_format.dart' show mediaParamsLine;
 import '../mention/mention_chip.dart';
 import '../secret_mask.dart';
+import '../voice/hush_voice_message.dart';
 import 'message_actions.dart';
 import 'message_selection.dart';
 import 'quote_chip.dart';
@@ -63,8 +64,14 @@ class UserBubble extends StatelessWidget {
   /// "引用" in the long-press menu (and in 选择文字); null leaves it out.
   final ValueChanged<String>? onQuote;
 
-  /// What the bubble shows: a generation request without its header.
-  String get _shown => GenerateHeader.parse(text)?.description ?? text;
+  /// What the bubble shows: a generation request without its header, or a Hush voice transcript.
+  String get _shown {
+    final base = GenerateHeader.parse(text)?.description ?? text;
+    final (:quote, :body) = splitQuote(base);
+    final hush = HushVoiceMessage.parse(quote == null ? base : body);
+    if (hush == null) return base;
+    return quote == null ? hush.transcript : withQuote(quote, hush.transcript);
+  }
 
   Future<void> _menu(BuildContext context) async {
     final onEdit = this.onEdit;
@@ -116,10 +123,22 @@ class UserBubble extends StatelessWidget {
     final generate = GenerateHeader.parse(text);
     final shown = generate?.description ?? text;
     final (:quote, :body) = splitQuote(shown);
+    final hush = HushVoiceMessage.parse(quote == null ? shown : body);
+    final visibleBody = hush?.transcript ?? (quote == null ? shown : body);
     final interactive = pendingLabel == null;
     // Long-press selects in place. `@` references draw as chips; text with a
     // credential stays a plain SecretText.
-    Widget content = ReferenceText(quote == null ? shown : body, style: style, interactive: interactive);
+    Widget content = ReferenceText(visibleBody, style: style, interactive: interactive);
+    if (hush != null) {
+      content = Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          HushVoiceBubbleHeader(message: hush, color: textColor),
+          if (visibleBody.isNotEmpty) content,
+        ],
+      );
+    }
     if (quote != null) {
       content = Column(
         mainAxisSize: MainAxisSize.min,
@@ -130,7 +149,7 @@ class UserBubble extends StatelessWidget {
             maskSecrets(quote, mark: '•'),
             color: bubbleVariant == ThemeUserBubbleStyle.gradient ? textColor : null,
           ),
-          if (body.isNotEmpty) ...[const SizedBox(height: 6), content],
+          if (visibleBody.isNotEmpty || hush != null) ...[const SizedBox(height: 6), content],
         ],
       );
     }
