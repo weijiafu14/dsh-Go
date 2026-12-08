@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -172,17 +174,41 @@ Future<HushSocket> defaultHushSocketConnector(String url, String token) async {
   return _IoHushSocket(ws);
 }
 
+/// Wrap raw 16 kHz mono PCM16 LE samples in a canonical 44-byte RIFF/WAVE header.
+Uint8List wrapHushPcm16AsWav(Uint8List pcm) {
+  final evenLen = pcm.length & ~1;
+  final wav = Uint8List(44 + evenLen);
+  final hdr = ByteData.sublistView(wav, 0, 44);
+  wav.setRange(0, 4, const [0x52, 0x49, 0x46, 0x46]); // RIFF
+  hdr.setUint32(4, 36 + evenLen, Endian.little);
+  wav.setRange(8, 12, const [0x57, 0x41, 0x56, 0x45]); // WAVE
+  wav.setRange(12, 16, const [0x66, 0x6d, 0x74, 0x20]); // fmt 
+  hdr.setUint32(16, 16, Endian.little); // PCM fmt chunk size
+  hdr.setUint16(20, 1, Endian.little); // PCM format
+  hdr.setUint16(22, 1, Endian.little); // Mono
+  hdr.setUint32(24, 16000, Endian.little); // 16 kHz sample rate
+  hdr.setUint32(28, 32000, Endian.little); // Byte rate = 16000 * 1 * 2
+  hdr.setUint16(32, 2, Endian.little); // Block align
+  hdr.setUint16(34, 16, Endian.little); // Bits per sample
+  wav.setRange(36, 40, const [0x64, 0x61, 0x74, 0x61]); // data
+  hdr.setUint32(40, evenLen, Endian.little);
+  wav.setRange(44, 44 + evenLen, pcm, 0);
+  return wav;
+}
+
 /// Mobile quiet-voice controller:
-/// - Hold & speak -> Release sends immediately with waveform + toneless pinyin + homophone tolerance
+/// - Hold & speak -> Release sends immediately with waveform + homophone tolerance
+/// - Reuses the active DSH Remote encrypted connection (`speech/transcribe`) so 5G / Wi-Fi / anywhere
+///   works with zero separate LAN IP or secondary connection; falls back to legacy WS only when needed.
 /// - Slide up -> Release keeps clean transcript in input box without sending
 /// - Slide left -> Cancel and restore pre-hold draft
 /// - Quick tap -> Hands-free locked dictation with Cancel / Keep-in-Input / Send controls
-/// - Auto-falls back to on-device phone voice if Mac Hush server is unreachable.
 class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
   HushVoiceController({
     required this.input,
     required this.settings,
     required this.sessionId,
+    this.client,
     this.fallbackVoice,
     this.onDirectSend,
     HushAudioSource? audio,
@@ -200,6 +226,7 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
   final TextEditingController input;
   final HushSettings Function() settings;
   final String? Function() sessionId;
+  final DshClient? Function()? client;
   final VoiceInputController? fallbackVoice;
 
   /// Called on release when direct-send is selected; receives formatted [HushVoiceMessage] text.
@@ -227,6 +254,10 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
   StreamSubscription<dynamic>? _wsSub;
   StreamSubscription<HushAudioFrame>? _frameSub;
   StreamSubscription<int>? _errSub;
+  bool _useRemoteTunnel = false;
+  DshClient? _activeRemote;
+  bool _activeWhisperMode = true;
+  final BytesBuilder _pcmBuffer = BytesBuilder(copy: false);
   String _baseSnapshot = '';
   int _anchorStart = 0;
   int _activeLen = 0;
@@ -239,11 +270,16 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
   bool _pendingLock = false;
   bool _connecting = false;
 
+  DshClient? get _remoteClient {
+    final c = client?.call();
+    return (c != null && c.canTranscribe) ? c : null;
+  }
+
   HushPhase get phase => _phase;
   HushGestureZone get gestureZone => _gestureZone;
   bool get lockedHandsFree => _lockedHandsFree;
   bool get active => _phase != HushPhase.idle;
-  bool get available => settings().usable;
+  bool get available => settings().enabled && (_remoteClient != null || settings().configured);
   bool get whisperMode => settings().whisperMode;
   bool get autoSendOnRelease => settings().autoSendOnRelease && onDirectSend != null;
 
@@ -259,7 +295,8 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> beginHold() async {
     if (_disposed || active || _connecting) return;
     final cfg = settings();
-    if (!cfg.usable) {
+    final remote = _remoteClient;
+    if (!cfg.enabled || (remote == null && !cfg.configured)) {
       unawaited(fallbackVoice?.start());
       return;
     }
@@ -272,6 +309,10 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
     _pendingDirectSend = false;
     _pendingLock = false;
     _lockedHandsFree = false;
+    _useRemoteTunnel = false;
+    _activeRemote = null;
+    _activeWhisperMode = cfg.whisperMode;
+    _pcmBuffer.clear();
     _gestureZone = defaultZone;
     _phase = HushPhase.recording;
     _baseSnapshot = existing;
@@ -297,68 +338,81 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
 
-    // 2. Connect to first reachable Mac hush-input endpoint
-    HushSocket? ws;
-    for (final ep in cfg.endpoints) {
-      if (!_isGen(gen)) return;
-      try {
-        ws = await _connect(ep, cfg.token);
-        break;
-      } catch (_) {
-        // Try next configured endpoint
-      }
-    }
-    if (!_isGen(gen)) {
-      await ws?.close();
-      return;
-    }
-    if (ws == null) {
-      _resetIdle();
-      if (fallbackVoice != null && fallbackVoice!.available) {
-        onMessage?.call(const VoiceMessage('Mac Hush 离线，已切换手机本机语音'));
-        unawaited(fallbackVoice!.start());
-      } else {
-        onMessage?.call(const VoiceMessage('无法连接 Mac Hush 服务，请检查 Wi-Fi 或设置', change: true));
-      }
-      return;
-    }
-
-    _ws = ws;
-    _wsSub = ws.stream.listen(
-      (raw) => _onWsMessage(gen, raw),
-      onError: (_) {
+    // 2. Prefer unified DSH Remote encrypted tunnel (`speech/transcribe`) so 5G / Wi-Fi / anywhere
+    //    works over the single active connection with zero separate LAN WebSocket!
+    if (remote != null) {
+      _useRemoteTunnel = true;
+      _activeRemote = remote;
+    } else {
+      // Legacy fallback: direct Mac LAN WebSocket when no Remote speech tunnel is available
+      HushSocket? ws;
+      for (final ep in cfg.endpoints) {
         if (!_isGen(gen)) return;
-        _teardown(restoreDraft: false);
-        onMessage?.call(const VoiceMessage('Hush 语音连接中断'));
-      },
-      onDone: () {
-        if (!_isGen(gen)) return;
-        _finalizeAfterFlush();
-      },
-    );
+        try {
+          ws = await _connect(ep, cfg.token);
+          break;
+        } catch (_) {
+          // Try next configured endpoint
+        }
+      }
+      if (!_isGen(gen)) {
+        await ws?.close();
+        return;
+      }
+      if (ws == null) {
+        _resetIdle();
+        if (fallbackVoice != null && fallbackVoice!.available) {
+          onMessage?.call(const VoiceMessage('Mac Hush 离线，已切换手机本机语音'));
+          unawaited(fallbackVoice!.start());
+        } else {
+          onMessage?.call(const VoiceMessage('无法连接 Mac Hush 服务，请检查 Wi-Fi 或设置', change: true));
+        }
+        return;
+      }
 
-    // 3. Send initial session & DSP config (fast 0.55s first draft for snappy feedback)
-    ws.sendText(
-      jsonEncode({
-        'type': 'config',
-        'session_id': sessionId() ?? '',
-        'dsp_mode': cfg.dspMode,
-        'mode': 'dictate',
-        'edit_target_draft': existing,
-        'confirmed_text': existing.length > 500 ? existing.substring(existing.length - 500) : existing,
-        'silence_sec': 0.85,
-        'first_draft_sec': 0.55,
-      }),
-    );
+      _ws = ws;
+      _wsSub = ws.stream.listen(
+        (raw) => _onWsMessage(gen, raw),
+        onError: (_) {
+          if (!_isGen(gen)) return;
+          _teardown(restoreDraft: false);
+          onMessage?.call(const VoiceMessage('Hush 语音连接中断'));
+        },
+        onDone: () {
+          if (!_isGen(gen)) return;
+          _finalizeAfterFlush();
+        },
+      );
+
+      // 3. Send initial session & DSP config (fast 0.55s first draft for snappy feedback)
+      ws.sendText(
+        jsonEncode({
+          'type': 'config',
+          'session_id': sessionId() ?? '',
+          'dsp_mode': cfg.dspMode,
+          'mode': 'dictate',
+          'edit_target_draft': existing,
+          'confirmed_text': existing.length > 500 ? existing.substring(existing.length - 500) : existing,
+          'silence_sec': 0.85,
+          'first_draft_sec': 0.55,
+        }),
+      );
+    }
 
     // 4. Start native iOS measurement-mode 6x tanh streaming capture
     _frameSub = _audio.frames.listen((frame) {
-      if (!_isGen(gen) || _stopping) return;
-      level.value = frame.level;
-      if (_waveSamples.length < 4096) {
-        _waveSamples.add(frame.level);
+      if (!_isGen(gen)) return;
+      if (!_stopping) {
+        level.value = frame.level;
+        if (_waveSamples.length < 4096) {
+          _waveSamples.add(frame.level);
+        }
       }
-      _ws?.sendBytes(frame.bytes);
+      if (_useRemoteTunnel) {
+        _pcmBuffer.add(frame.bytes);
+      } else if (!_stopping) {
+        _ws?.sendBytes(frame.bytes);
+      }
     });
     _errSub = _audio.errors.listen((code) {
       if (!_isGen(gen)) return;
@@ -429,11 +483,36 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
     _stopping = true;
     _pendingDirectSend = wantSend;
     _lockedHandsFree = false;
+    final gen = _generation;
     await _stopMicOnly();
+    if (!_isGen(gen)) return;
     _clearProvisional();
 
     _phase = HushPhase.refining;
     _notify();
+
+    if (_useRemoteTunnel) {
+      final pcm = _pcmBuffer.takeBytes();
+      final elapsed = _recordStart == null ? Duration.zero : DateTime.now().difference(_recordStart!);
+      final samples = List<double>.of(_waveSamples);
+      final remote = _activeRemote;
+      final whisper = _activeWhisperMode;
+      if (remote == null || pcm.length < 3200) {
+        _finalizeAfterFlush(overrideElapsed: elapsed, overrideSamples: samples);
+        return;
+      }
+      unawaited(
+        _transcribeViaRemoteTunnel(
+          gen: gen,
+          remote: remote,
+          pcm: pcm,
+          whisperMode: whisper,
+          elapsed: elapsed,
+          samples: samples,
+        ),
+      );
+      return;
+    }
 
     if (_ws != null) {
       _ws!.sendText(jsonEncode({'type': 'flush'}));
@@ -443,6 +522,52 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
       });
     } else {
       _finalizeAfterFlush();
+    }
+  }
+
+  Future<void> _transcribeViaRemoteTunnel({
+    required int gen,
+    required DshClient remote,
+    required Uint8List pcm,
+    required bool whisperMode,
+    required Duration elapsed,
+    required List<double> samples,
+  }) async {
+    // 40s per chunk (1.28 MB raw PCM16 -> ~1.71 MB base64): strictly below the 2 MB direct RPC cap.
+    const maxChunkBytes = 40 * 32000;
+    final providerId = whisperMode ? 'hush-whisper' : 'hush-normal';
+    final parts = <String>[];
+    try {
+      for (var offset = 0; offset < pcm.length; offset += maxChunkBytes) {
+        if (!_isGen(gen)) return;
+        final end = (offset + maxChunkBytes < pcm.length) ? offset + maxChunkBytes : pcm.length;
+        final slice = Uint8List.sublistView(pcm, offset, end);
+        if (slice.length < 3200) continue;
+        final wav = wrapHushPcm16AsWav(slice);
+        final res = await remote.transcribe(
+          wav,
+          providerId: providerId,
+          language: 'auto',
+          timeout: const Duration(seconds: 30),
+        );
+        if (!_isGen(gen)) return;
+        final piece = res.text.trim();
+        if (piece.isNotEmpty) {
+          parts.add(piece);
+        }
+      }
+      if (!_isGen(gen)) return;
+      final fullText = parts.join().trim();
+      if (fullText.isNotEmpty) {
+        _writeActiveSpan(fullText, commit: true, lockedLen: fullText.length);
+        onRecognized?.call();
+      }
+      _finalizeAfterFlush(overrideElapsed: elapsed, overrideSamples: samples);
+    } catch (err) {
+      if (!_isGen(gen)) return;
+      _teardown(restoreDraft: false);
+      final detail = err.toString().split('\n').first;
+      onMessage?.call(VoiceMessage('Hush 识别失败：$detail'));
     }
   }
 
@@ -494,11 +619,11 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  void _finalizeAfterFlush() {
+  void _finalizeAfterFlush({Duration? overrideElapsed, List<double>? overrideSamples}) {
     final shouldSend = _pendingDirectSend && onDirectSend != null;
     final transcript = input.text.trim();
-    final elapsed = _recordStart == null ? Duration.zero : DateTime.now().difference(_recordStart!);
-    final samples = List<double>.of(_waveSamples);
+    final elapsed = overrideElapsed ?? (_recordStart == null ? Duration.zero : DateTime.now().difference(_recordStart!));
+    final samples = overrideSamples ?? List<double>.of(_waveSamples);
     final pinyin = _pinyinParts.join(' ').trim();
 
     _teardown(restoreDraft: false);
@@ -566,12 +691,12 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _stopMicOnly() async {
+    await _audio.stop();
     await _frameSub?.cancel();
     _frameSub = null;
     await _errSub?.cancel();
     _errSub = null;
     level.value = 0;
-    await _audio.stop();
   }
 
   void _teardown({required bool restoreDraft}) {
@@ -581,6 +706,9 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
     _pendingRelease = false;
     _pendingDirectSend = false;
     _pendingLock = false;
+    _useRemoteTunnel = false;
+    _activeRemote = null;
+    _pcmBuffer.clear();
     _closeTimer?.cancel();
     _closeTimer = null;
 

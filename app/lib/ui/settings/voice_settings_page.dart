@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -9,6 +10,7 @@ import '../../l10n/l10n.dart';
 import '../../speech/speech_audio.dart';
 import '../../speech/speech_settings.dart';
 import '../../state/android_features.dart';
+import '../../state/connection_state.dart';
 import '../../state/hush_settings.dart';
 import '../../state/streaming_asr_model_state.dart';
 import '../../state/streaming_asr_state.dart' show SystemAsrReadiness, ohosStreamingAsrReadyProvider;
@@ -833,7 +835,26 @@ class _HushVoiceSectionState extends ConsumerState<_HushVoiceSection> {
       _probing = true;
       _probe = null;
     });
-    final res = await notifier.testConnection();
+    HushProbeResult? res;
+    final client = ref.read(activeConnectionProvider).value?.client;
+    if (client != null && client.canTranscribe) {
+      try {
+        final catalog = await client.speechCatalog().timeout(const Duration(seconds: 5));
+        final hushProvider = catalog?.providers.where((p) => p.id == 'hush-whisper').firstOrNull;
+        if (hushProvider != null) {
+          res = HushProbeResult(
+            ok: true,
+            ready: true,
+            endpoint: 'DSH Remote',
+            model: hushProvider.name,
+            message: '已复用当前 DSH Remote 连接 (${hushProvider.name} · 5G/Wi-Fi 通用)',
+          );
+        }
+      } catch (_) {
+        // Fall through to optional direct WS probe below.
+      }
+    }
+    res ??= await notifier.testConnection();
     if (!mounted) return;
     setState(() {
       _probing = false;
@@ -844,6 +865,8 @@ class _HushVoiceSectionState extends ConsumerState<_HushVoiceSection> {
   @override
   Widget build(BuildContext context) {
     final s = ref.watch(hushSettingsProvider);
+    final remoteClient = ref.watch(activeConnectionProvider).value?.client;
+    final remoteReady = remoteClient != null && remoteClient.canTranscribe;
     final notifier = ref.read(hushSettingsProvider.notifier);
     _syncFrom(s);
 
@@ -852,12 +875,14 @@ class _HushVoiceSectionState extends ConsumerState<_HushVoiceSection> {
 
     return SettingsSection(
       title: 'Hush 气声输入',
-      footer: const Text('按住麦克风轻声说话，松手直接附带波形与气声容错提示发送；上滑落入输入框（不发送），左滑取消，轻点锁定免按住。连不上 Mac 时自动降级本机语音。'),
+      footer: const Text('默认复用当前 DSH Remote 加密连接（5G / Wi-Fi 通用，无需单独配置局域网地址）；按住麦克风轻声说话，松手直发，上滑落入输入框，左滑取消，轻点锁定。'),
       children: [
         SettingsSwitchTile(
           key: const ValueKey('hush-voice-enabled'),
           title: '启用 Hush 气声输入',
-          subtitle: s.configured ? '已配置 ${s.endpoints.length} 个服务地址' : '需填写 Mac hush-input 服务地址',
+          subtitle: remoteReady
+              ? '自动复用当前 DSH Remote 连接（5G / Wi-Fi 通用）'
+              : (s.configured ? '已配置 ${s.endpoints.length} 个直连备用地址' : '连接 Mac 后自动启用'),
           value: s.enabled,
           onChanged: (v) => unawaited(notifier.setEnabled(v)),
         ),

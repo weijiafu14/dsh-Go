@@ -109,7 +109,7 @@ class HushSettingsController extends Notifier<HushSettings> {
       );
       final storedToken = prefs.getString(keyToken)?.trim() ?? '';
       final token = storedToken.isNotEmpty ? storedToken : (bundled?.token ?? '');
-      final enabled = prefs.getBool(keyEnabled) ?? (bundled?.enabled ?? endpoints.isNotEmpty);
+      final enabled = prefs.getBool(keyEnabled) ?? (bundled?.enabled ?? true);
       final whisperMode = prefs.getBool(keyWhisper) ?? (bundled?.whisperMode ?? true);
       final autoSendOnRelease = prefs.getBool(keyAutoSend) ?? (bundled?.autoSendOnRelease ?? true);
 

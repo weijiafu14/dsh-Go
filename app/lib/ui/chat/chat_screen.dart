@@ -478,6 +478,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
       input: _input,
       settings: () => mounted ? ref.read(hushSettingsProvider) : const HushSettings(),
       sessionId: () => mounted ? ref.read(currentSessionProvider) : null,
+      client: () => mounted ? ref.read(activeConnectionProvider).value?.client : null,
       fallbackVoice: _voice,
       onDirectSend: (wireText) {
         if (mounted) unawaited(_send(directText: wireText));

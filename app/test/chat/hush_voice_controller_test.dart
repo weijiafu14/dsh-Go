@@ -9,8 +9,12 @@ import 'package:dsh_app/ui/chat/voice/hush_voice_message.dart';
 import 'package:dsh_app/ui/chat/voice/hush_widgets.dart';
 import 'package:dsh_app/ui/chat/voice/voice_bridge.dart';
 import 'package:dsh_app/ui/shell/drawer_drag.dart';
+import 'package:dsh_client/dsh_client.dart';
+import 'package:dsh_remote/dsh_remote.dart' show harnessRemoteAllowlist;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import 'support/composer_fakes.dart';
 
 class _FakeAudioSource implements HushAudioSource {
   final _frames = StreamController<HushAudioFrame>.broadcast();
@@ -337,6 +341,77 @@ void main() {
     await tester.pump();
     expect(controller.phase, HushPhase.idle);
     expect(audio.cancelled, isTrue);
+
+    controller.dispose();
+    input.dispose();
+    await audio.close();
+  });
+
+  test('harnessRemoteAllowlist allows official speech/* endpoints over DSH Remote tunnel', () {
+    expect(harnessRemoteAllowlist, contains('speech/catalog'));
+    expect(harnessRemoteAllowlist, contains('speech/transcribe'));
+  });
+
+  test('unified DSH Remote tunnel transcribes via speech/transcribe without any separate WS endpoint', () async {
+    final input = MentionTextController();
+    final audio = _FakeAudioSource();
+    final sentMessages = <String>[];
+    var wsConnectCalled = false;
+    final carrier = FakeRpcCarrier({
+      'speech/transcribe': (_) => {
+        'text': '出门5G也能直接气声发消息',
+        'audioSeconds': 1.2,
+        'inferenceSeconds': 0.2,
+      },
+    });
+    final client = DshClient.withCarrier(carrier);
+
+    final controller = HushVoiceController(
+      input: input,
+      settings: () => const HushSettings(
+        enabled: true,
+        whisperMode: true,
+        autoSendOnRelease: true,
+        endpoints: [],
+        loaded: true,
+      ),
+      sessionId: () => 'sess-remote-5g',
+      client: () => client,
+      onDirectSend: sentMessages.add,
+      audio: audio,
+      connect: (url, token) async {
+        wsConnectCalled = true;
+        throw StateError('Should not open secondary WS when DSH Remote speech is available');
+      },
+      observeLifecycle: false,
+    );
+
+    expect(controller.available, isTrue);
+    await controller.beginHold();
+    expect(controller.phase, HushPhase.recording);
+    expect(wsConnectCalled, isFalse);
+
+    // Emit >= 3200 bytes of PCM16 (2 frames x 2048 bytes = 4096 bytes)
+    audio.emitFrame(0.45);
+    audio.emitFrame(0.80);
+    await Future<void>.delayed(Duration.zero);
+
+    await controller.finishHold(directSend: true);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    expect(controller.phase, HushPhase.idle);
+    expect(wsConnectCalled, isFalse);
+    final req = carrier.argsOf('speech/transcribe').single['request'] as Map<String, Object?>;
+    expect(req['providerId'], 'hush-whisper');
+    final wavBytes = base64Decode(req['audioBase64'] as String);
+    expect(ascii.decode(wavBytes.sublist(0, 4)), 'RIFF');
+    expect(ascii.decode(wavBytes.sublist(8, 12)), 'WAVE');
+    expect(wavBytes.length, 44 + 4096);
+
+    expect(sentMessages, hasLength(1));
+    final parsed = HushVoiceMessage.parse(sentMessages.single);
+    expect(parsed, isNotNull);
+    expect(parsed!.transcript, '出门5G也能直接气声发消息');
 
     controller.dispose();
     input.dispose();
