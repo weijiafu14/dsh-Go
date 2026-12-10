@@ -249,6 +249,13 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
   bool _disposed = false;
   int _generation = 0;
 
+  static const int _kBytesPerSec = 32000; // 16 kHz * 1 ch * 2 bytes
+  static const int _kMinSpeechBytes = 3200; // 100 ms
+  static const int _kFirstDraftBytes = 24000; // ~0.75 s for fast first live preview
+  static const int _kDraftStepBytes = 32000; // ~1.0 s live preview refresh cadence
+  static const int _kSoftMaxUttBytes = 10 * _kBytesPerSec; // 10 s soft split on micro-pause
+  static const int _kHardMaxUttBytes = 13 * _kBytesPerSec; // 13 s hard split cap
+
   // Per-hold state
   HushSocket? _ws;
   StreamSubscription<dynamic>? _wsSub;
@@ -258,6 +265,16 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
   DshClient? _activeRemote;
   bool _activeWhisperMode = true;
   final BytesBuilder _pcmBuffer = BytesBuilder(copy: false);
+  final List<Uint8List> _commitQueue = [];
+  int _uttSeq = 0;
+  int _uttVoiceMs = 0;
+  int _uttSilenceMs = 0;
+  int _lastDraftBytes = 0;
+  double _levelFloor = 0.004;
+  bool _rpcInFlight = false;
+  bool _flushPending = false;
+  Duration _flushElapsed = Duration.zero;
+  List<double> _flushSamples = const [];
   String _baseSnapshot = '';
   int _anchorStart = 0;
   int _activeLen = 0;
@@ -313,6 +330,16 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
     _activeRemote = null;
     _activeWhisperMode = cfg.whisperMode;
     _pcmBuffer.clear();
+    _commitQueue.clear();
+    _uttSeq = 0;
+    _uttVoiceMs = 0;
+    _uttSilenceMs = 0;
+    _lastDraftBytes = 0;
+    _levelFloor = 0.004;
+    _rpcInFlight = false;
+    _flushPending = false;
+    _flushElapsed = Duration.zero;
+    _flushSamples = const [];
     _gestureZone = defaultZone;
     _phase = HushPhase.recording;
     _baseSnapshot = existing;
@@ -409,7 +436,12 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
         }
       }
       if (_useRemoteTunnel) {
-        _pcmBuffer.add(frame.bytes);
+        if (_stopping) {
+          // Keep the final <64 ms tail flushed by VoiceChannel.swift.finish() so the last syllable is never clipped.
+          _pcmBuffer.add(frame.bytes);
+        } else {
+          _onRemoteAudioFrame(gen, frame);
+        }
       } else if (!_stopping) {
         _ws?.sendBytes(frame.bytes);
       }
@@ -482,6 +514,7 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
     }
     _stopping = true;
     _pendingDirectSend = wantSend;
+    _gestureZone = wantSend ? HushGestureZone.send : HushGestureZone.keepInInput;
     _lockedHandsFree = false;
     final gen = _generation;
     await _stopMicOnly();
@@ -493,24 +526,31 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
 
     if (_useRemoteTunnel) {
       final pcm = _pcmBuffer.takeBytes();
+      _uttSeq++;
+      _uttVoiceMs = 0;
+      _uttSilenceMs = 0;
+      _lastDraftBytes = 0;
       final elapsed = _recordStart == null ? Duration.zero : DateTime.now().difference(_recordStart!);
       final samples = List<double>.of(_waveSamples);
       final remote = _activeRemote;
-      final whisper = _activeWhisperMode;
-      if (remote == null || pcm.length < 3200) {
+      if (remote == null) {
         _finalizeAfterFlush(overrideElapsed: elapsed, overrideSamples: samples);
         return;
       }
-      unawaited(
-        _transcribeViaRemoteTunnel(
-          gen: gen,
-          remote: remote,
-          pcm: pcm,
-          whisperMode: whisper,
-          elapsed: elapsed,
-          samples: samples,
-        ),
-      );
+      if (pcm.length >= _kMinSpeechBytes) {
+        const maxChunkBytes = 40 * _kBytesPerSec;
+        for (var offset = 0; offset < pcm.length; offset += maxChunkBytes) {
+          final end = (offset + maxChunkBytes < pcm.length) ? offset + maxChunkBytes : pcm.length;
+          final slice = Uint8List.sublistView(pcm, offset, end);
+          if (slice.length >= _kMinSpeechBytes) {
+            _commitQueue.add(slice);
+          }
+        }
+      }
+      _flushPending = true;
+      _flushElapsed = elapsed;
+      _flushSamples = samples;
+      _pumpRemoteQueue(gen);
       return;
     }
 
@@ -525,49 +565,169 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _transcribeViaRemoteTunnel({
-    required int gen,
-    required DshClient remote,
-    required Uint8List pcm,
-    required bool whisperMode,
-    required Duration elapsed,
-    required List<double> samples,
-  }) async {
-    // 40s per chunk (1.28 MB raw PCM16 -> ~1.71 MB base64): strictly below the 2 MB direct RPC cap.
-    const maxChunkBytes = 40 * 32000;
-    final providerId = whisperMode ? 'hush-whisper' : 'hush-normal';
-    final parts = <String>[];
-    try {
-      for (var offset = 0; offset < pcm.length; offset += maxChunkBytes) {
-        if (!_isGen(gen)) return;
-        final end = (offset + maxChunkBytes < pcm.length) ? offset + maxChunkBytes : pcm.length;
-        final slice = Uint8List.sublistView(pcm, offset, end);
-        if (slice.length < 3200) continue;
-        final wav = wrapHushPcm16AsWav(slice);
-        final res = await remote.transcribe(
-          wav,
-          providerId: providerId,
-          language: 'auto',
-          timeout: const Duration(seconds: 30),
-        );
-        if (!_isGen(gen)) return;
-        final piece = res.text.trim();
-        if (piece.isNotEmpty) {
-          parts.add(piece);
+  void _onRemoteAudioFrame(int gen, HushAudioFrame frame) {
+    final frameMs = (frame.bytes.length * 1000) ~/ _kBytesPerSec;
+    _pcmBuffer.add(frame.bytes);
+
+    // VoiceChannel.swift computes level = rms_raw * 22.0: a real -43 dB quiet whisper has level ~0.025,
+    // while a quiet night room floor (-78 dB) has level ~0.0005. Keep lower bound at 0.012 so soft whispers
+    // always trigger live streaming text in the input box!
+    final voiceThreshold = (_levelFloor * 1.8).clamp(0.012, 0.25);
+    final isVoice = frame.level >= voiceThreshold;
+    if (!isVoice) {
+      _levelFloor = _levelFloor * 0.92 + frame.level * 0.08;
+    }
+    if (isVoice) {
+      _uttVoiceMs += frameMs;
+      _uttSilenceMs = 0;
+    } else if (_uttVoiceMs > 0) {
+      _uttSilenceMs += frameMs;
+    } else if (frame.level < 0.008 && _pcmBuffer.length > 16000) {
+      // Trim only true pre-speech silence (level < 0.008) so quiet whisper onsets are never trimmed.
+      final raw = _pcmBuffer.takeBytes();
+      final keepStart = raw.length - 10240;
+      _pcmBuffer.add(Uint8List.sublistView(raw, keepStart));
+    }
+
+    // 1. Auto-commit completed sentence on natural pause (~0.85s) or long continuous monologue cap
+    final naturalPause = _uttVoiceMs >= 450 && _uttSilenceMs >= 850 && _pcmBuffer.length >= 16000;
+    final softCap = _pcmBuffer.length >= _kSoftMaxUttBytes && _uttSilenceMs >= 200;
+    final hardCap = _pcmBuffer.length >= _kHardMaxUttBytes;
+    if (naturalPause || softCap || hardCap) {
+      final raw = _pcmBuffer.takeBytes();
+      Uint8List slice = raw;
+      if (hardCap && !naturalPause && raw.length >= _kSoftMaxUttBytes + _kMinSpeechBytes) {
+        final cut = _cutAtQuietestPcmBoundary(raw, _kSoftMaxUttBytes, raw.length);
+        slice = Uint8List.sublistView(raw, 0, cut);
+        if (raw.length - cut > 0) {
+          _pcmBuffer.add(Uint8List.sublistView(raw, cut));
         }
       }
-      if (!_isGen(gen)) return;
-      final fullText = parts.join().trim();
-      if (fullText.isNotEmpty) {
-        _writeActiveSpan(fullText, commit: true, lockedLen: fullText.length);
-        onRecognized?.call();
+      _uttSeq++;
+      _uttVoiceMs = _pcmBuffer.length > 0 ? (_pcmBuffer.length * 1000) ~/ _kBytesPerSec : 0;
+      _uttSilenceMs = 0;
+      _lastDraftBytes = 0;
+      _commitQueue.add(slice);
+      _pumpRemoteQueue(gen);
+      return;
+    }
+
+    // 2. Live streaming draft preview while speaking (~0.75s first draft, ~1.0s cadence thereafter)
+    if (_rpcInFlight || _commitQueue.isNotEmpty) return;
+    final bufLen = _pcmBuffer.length;
+    final wantFirstDraft = _lastDraftBytes == 0 && _uttVoiceMs >= 400 && bufLen >= _kFirstDraftBytes;
+    final wantNextDraft = _lastDraftBytes > 0 && _uttVoiceMs >= 400 && (bufLen - _lastDraftBytes) >= _kDraftStepBytes;
+    if (wantFirstDraft || wantNextDraft) {
+      final snap = _pcmBuffer.toBytes();
+      _lastDraftBytes = snap.length;
+      unawaited(_runLiveDraftRpc(gen, _uttSeq, snap));
+    }
+  }
+
+  int _cutAtQuietestPcmBoundary(Uint8List pcm, int minByte, int maxByte) {
+    const winBytes = 2560; // 80 ms at 16 kHz PCM16
+    const stepBytes = 640; // 20 ms
+    final lo = (minByte & ~1).clamp(0, pcm.length);
+    final hi = ((maxByte - winBytes) & ~1).clamp(lo, pcm.length);
+    if (hi <= lo) return pcm.length & ~1;
+    final data = ByteData.sublistView(pcm);
+    var bestCut = pcm.length & ~1;
+    var bestEnergy = double.infinity;
+    for (var pos = lo; pos <= hi; pos += stepBytes) {
+      var energy = 0.0;
+      for (var i = pos; i < pos + winBytes; i += 2) {
+        final s = data.getInt16(i, Endian.little).toDouble();
+        energy += s * s;
       }
-      _finalizeAfterFlush(overrideElapsed: elapsed, overrideSamples: samples);
+      if (energy < bestEnergy) {
+        bestEnergy = energy;
+        bestCut = (pos + (winBytes ~/ 2)) & ~1;
+      }
+    }
+    return bestCut;
+  }
+
+  Future<void> _runLiveDraftRpc(int gen, int seq, Uint8List pcm) async {
+    final remote = _activeRemote;
+    if (remote == null || _rpcInFlight || !_isGen(gen)) return;
+    _rpcInFlight = true;
+    final providerId = _activeWhisperMode ? 'hush-whisper' : 'hush-normal';
+    try {
+      final wav = wrapHushPcm16AsWav(pcm);
+      final res = await remote.transcribe(
+        wav,
+        providerId: providerId,
+        language: 'auto',
+        timeout: const Duration(seconds: 12),
+      );
+      if (!_isGen(gen) || _stopping || _uttSeq != seq) return;
+      final text = res.text.trim();
+      if (text.isNotEmpty) {
+        _writeActiveSpan(text, commit: false, lockedLen: 0);
+      }
+    } catch (_) {
+      // Live preview is best-effort; final commit on pause/release will still transcribe cleanly.
+    } finally {
+      if (_isGen(gen)) {
+        _rpcInFlight = false;
+        _pumpRemoteQueue(gen);
+      }
+    }
+  }
+
+  void _pumpRemoteQueue(int gen) {
+    if (!_isGen(gen) || _rpcInFlight) return;
+    final remote = _activeRemote;
+    if (remote == null) {
+      if (_flushPending) {
+        _flushPending = false;
+        _finalizeAfterFlush(overrideElapsed: _flushElapsed, overrideSamples: _flushSamples);
+      }
+      return;
+    }
+    if (_commitQueue.isNotEmpty) {
+      final slice = _commitQueue.removeAt(0);
+      unawaited(_runCommitRpc(gen, remote, slice));
+      return;
+    }
+    if (_flushPending) {
+      _flushPending = false;
+      _finalizeAfterFlush(overrideElapsed: _flushElapsed, overrideSamples: _flushSamples);
+    }
+  }
+
+  Future<void> _runCommitRpc(int gen, DshClient remote, Uint8List pcm) async {
+    _rpcInFlight = true;
+    final providerId = _activeWhisperMode ? 'hush-whisper' : 'hush-normal';
+    try {
+      final wav = wrapHushPcm16AsWav(pcm);
+      final res = await remote.transcribe(
+        wav,
+        providerId: providerId,
+        language: 'auto',
+        timeout: const Duration(seconds: 30),
+      );
+      if (!_isGen(gen)) return;
+      final piece = res.text.trim();
+      if (piece.isNotEmpty) {
+        _writeActiveSpan(piece, commit: true, lockedLen: piece.length);
+        onRecognized?.call();
+      } else if (_activeLen > 0) {
+        _writeActiveSpan('', commit: false, lockedLen: 0);
+      }
     } catch (err) {
       if (!_isGen(gen)) return;
+      _commitQueue.clear();
+      _flushPending = false;
       _teardown(restoreDraft: false);
       final detail = err.toString().split('\n').first;
       onMessage?.call(VoiceMessage('Hush 识别失败：$detail'));
+      return;
+    } finally {
+      if (_isGen(gen)) {
+        _rpcInFlight = false;
+        _pumpRemoteQueue(gen);
+      }
     }
   }
 
@@ -709,6 +869,13 @@ class HushVoiceController extends ChangeNotifier with WidgetsBindingObserver {
     _useRemoteTunnel = false;
     _activeRemote = null;
     _pcmBuffer.clear();
+    _commitQueue.clear();
+    _uttSeq = 0;
+    _uttVoiceMs = 0;
+    _uttSilenceMs = 0;
+    _lastDraftBytes = 0;
+    _rpcInFlight = false;
+    _flushPending = false;
     _closeTimer?.cancel();
     _closeTimer = null;
 

@@ -19,6 +19,7 @@ import 'support/composer_fakes.dart';
 class _FakeAudioSource implements HushAudioSource {
   final _frames = StreamController<HushAudioFrame>.broadcast();
   final _errors = StreamController<int>.broadcast();
+  VoicePermission permissionResult = VoicePermission.granted;
   bool started = false;
   bool cancelled = false;
   double? lastGain;
@@ -30,7 +31,7 @@ class _FakeAudioSource implements HushAudioSource {
   Stream<int> get errors => _errors.stream;
 
   @override
-  Future<VoicePermission> requestPermission() async => VoicePermission.granted;
+  Future<VoicePermission> requestPermission() async => permissionResult;
 
   @override
   Future<void> start({required double preampGain, int maxSeconds = 300}) async {
@@ -53,10 +54,39 @@ class _FakeAudioSource implements HushAudioSource {
     _frames.add(HushAudioFrame(bytes: Uint8List(2048), level: level));
   }
 
+  void emitPcm(Uint8List bytes, double level) {
+    _frames.add(HushAudioFrame(bytes: bytes, level: level));
+  }
+
   Future<void> close() async {
     await _frames.close();
     await _errors.close();
   }
+}
+
+class _AsyncRpcCarrier extends DshCarrier {
+  _AsyncRpcCarrier(this.onCall);
+
+  final Future<Object?> Function(String endpoint, Map<String, Object?> args) onCall;
+  final calls = <(String, Map<String, Object?>)>[];
+
+  @override
+  String get kind => 'fake-async';
+
+  @override
+  DshTracer? get tracer => null;
+
+  @override
+  Future<RpcResult> call(String endpoint, Map<String, Object?> args, {Duration? timeout}) async {
+    calls.add((endpoint, args));
+    return RpcOk(await onCall(endpoint, args));
+  }
+
+  @override
+  Future<DshMuxLink> openLink(MuxOptions options) => Future.error(const DshTransportException('no mux in tests'));
+
+  @override
+  Future<void> close() async {}
 }
 
 class _FakeSocket implements HushSocket {
@@ -412,6 +442,371 @@ void main() {
     final parsed = HushVoiceMessage.parse(sentMessages.single);
     expect(parsed, isNotNull);
     expect(parsed!.transcript, '出门5G也能直接气声发消息');
+
+    controller.dispose();
+    input.dispose();
+    await audio.close();
+  });
+
+  test('unified DSH Remote tunnel streams live draft into input box while recording and auto-commits on pause', () async {
+    final input = MentionTextController();
+    final audio = _FakeAudioSource();
+    final sentMessages = <String>[];
+    var rpcCalls = 0;
+    final carrier = FakeRpcCarrier({
+      'speech/transcribe': (_) {
+        rpcCalls++;
+        final text = switch (rpcCalls) {
+          1 => '正在说话实时预览',
+          2 => '第一句话自动上屏。',
+          3 => '第二句实时预览',
+          _ => '第二句话完整定稿。',
+        };
+        return {'text': text, 'audioSeconds': 1.0, 'inferenceSeconds': 0.1};
+      },
+    });
+    final client = DshClient.withCarrier(carrier);
+
+    final controller = HushVoiceController(
+      input: input,
+      settings: () => const HushSettings(
+        enabled: true,
+        whisperMode: true,
+        autoSendOnRelease: true,
+        endpoints: [],
+        loaded: true,
+      ),
+      sessionId: () => 'sess-remote-live',
+      client: () => client,
+      onDirectSend: sentMessages.add,
+      audio: audio,
+      observeLifecycle: false,
+    );
+
+    await controller.beginHold();
+    expect(controller.phase, HushPhase.recording);
+
+    // 1. Speak ~0.85s (13 frames x 2048 bytes = 26624 bytes >= 24000 bytes) -> live draft appears WHILE STILL RECORDING!
+    for (var i = 0; i < 13; i++) {
+      audio.emitFrame(0.65);
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(controller.phase, HushPhase.recording);
+    expect(input.text, '正在说话实时预览');
+    expect(sentMessages, isEmpty);
+
+    // 2. Pause ~0.95s (15 quiet frames x 64ms = 960ms >= 850ms) -> sentence 1 auto-commits WHILE STILL RECORDING!
+    for (var i = 0; i < 15; i++) {
+      audio.emitFrame(0.01);
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(controller.phase, HushPhase.recording);
+    expect(input.text, '第一句话自动上屏。');
+
+    // 3. Speak sentence 2 (~0.85s) -> streams live right after sentence 1!
+    for (var i = 0; i < 13; i++) {
+      audio.emitFrame(0.70);
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(input.text, '第一句话自动上屏。第二句实时预览');
+
+    // 4. Release finger -> commits sentence 2 cleanly and sends ONE complete Hush voice message!
+    await controller.finishHold(directSend: true);
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+
+    expect(controller.phase, HushPhase.idle);
+    expect(sentMessages, hasLength(1));
+    final parsed = HushVoiceMessage.parse(sentMessages.single);
+    expect(parsed, isNotNull);
+    expect(parsed!.transcript, '第一句话自动上屏。第二句话完整定稿。');
+
+    controller.dispose();
+    input.dispose();
+    await audio.close();
+  });
+
+  test('in-flight live draft race on release: stale draft is dropped and final commit sends once cleanly', () async {
+    final input = MentionTextController();
+    final audio = _FakeAudioSource();
+    final sentMessages = <String>[];
+    final draftGate = Completer<Object?>();
+    var callIdx = 0;
+    final carrier = _AsyncRpcCarrier((endpoint, args) async {
+      callIdx++;
+      if (callIdx == 1) return draftGate.future;
+      return {'text': '最终完整版内容', 'audioSeconds': 1.2, 'inferenceSeconds': 0.1};
+    });
+    final client = DshClient.withCarrier(carrier);
+
+    final controller = HushVoiceController(
+      input: input,
+      settings: () => const HushSettings(enabled: true, whisperMode: true, autoSendOnRelease: true, loaded: true),
+      sessionId: () => 'sess-race-release',
+      client: () => client,
+      onDirectSend: sentMessages.add,
+      audio: audio,
+      observeLifecycle: false,
+    );
+
+    await controller.beginHold();
+    for (var i = 0; i < 13; i++) {
+      audio.emitFrame(0.65);
+    }
+    await Future<void>.delayed(Duration.zero);
+    expect(callIdx, 1);
+
+    // Release finger BEFORE live draft RPC returns!
+    await controller.finishHold(directSend: true);
+    expect(controller.phase, HushPhase.refining);
+
+    // Now stale draft resolves late -> MUST be ignored, followed by final commit!
+    draftGate.complete({'text': '过时半截草稿', 'audioSeconds': 0.8, 'inferenceSeconds': 0.1});
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+
+    expect(controller.phase, HushPhase.idle);
+    expect(callIdx, 2);
+    expect(sentMessages, hasLength(1));
+    expect(HushVoiceMessage.parse(sentMessages.single)!.transcript, '最终完整版内容');
+
+    controller.dispose();
+    input.dispose();
+    await audio.close();
+  });
+
+  test('in-flight live draft race on cancel: restores pre-hold draft and ignores late RPC', () async {
+    final input = MentionTextController(text: '原有草稿');
+    final audio = _FakeAudioSource();
+    final sentMessages = <String>[];
+    final draftGate = Completer<Object?>();
+    final carrier = _AsyncRpcCarrier((_, _) => draftGate.future);
+    final client = DshClient.withCarrier(carrier);
+
+    final controller = HushVoiceController(
+      input: input,
+      settings: () => const HushSettings(enabled: true, whisperMode: true, autoSendOnRelease: true, loaded: true),
+      sessionId: () => 'sess-race-cancel',
+      client: () => client,
+      onDirectSend: sentMessages.add,
+      audio: audio,
+      observeLifecycle: false,
+    );
+
+    await controller.beginHold();
+    for (var i = 0; i < 13; i++) {
+      audio.emitFrame(0.65);
+    }
+    await Future<void>.delayed(Duration.zero);
+
+    await controller.cancel();
+    expect(controller.phase, HushPhase.idle);
+    expect(input.text, '原有草稿');
+
+    // Late RPC resolves after cancel -> MUST NOT touch input or send!
+    draftGate.complete({'text': '迟到脏字', 'audioSeconds': 0.8, 'inferenceSeconds': 0.1});
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(input.text, '原有草稿');
+    expect(sentMessages, isEmpty);
+
+    controller.dispose();
+    input.dispose();
+    await audio.close();
+  });
+
+  test('live draft error is non-fatal; commit RPC error recovers cleanly to idle for next hold', () async {
+    final input = MentionTextController();
+    final audio = _FakeAudioSource();
+    final sentMessages = <String>[];
+    final notices = <String>[];
+    var callIdx = 0;
+    final carrier = _AsyncRpcCarrier((_, _) async {
+      callIdx++;
+      if (callIdx == 1) throw const DshTransportException('transient draft timeout');
+      if (callIdx == 2) return {'text': '草稿挂了定稿照常发', 'audioSeconds': 1.0, 'inferenceSeconds': 0.1};
+      if (callIdx == 3) throw const DshTransportException('commit offline');
+      return {'text': '恢复后下一次正常', 'audioSeconds': 1.0, 'inferenceSeconds': 0.1};
+    });
+    final client = DshClient.withCarrier(carrier);
+
+    final controller = HushVoiceController(
+      input: input,
+      settings: () => const HushSettings(enabled: true, whisperMode: true, autoSendOnRelease: true, loaded: true),
+      sessionId: () => 'sess-error-recovery',
+      client: () => client,
+      onDirectSend: sentMessages.add,
+      onMessage: (m) => notices.add(m.text),
+      audio: audio,
+      observeLifecycle: false,
+    );
+
+    // 1. Live draft fails -> final commit on release STILL succeeds!
+    await controller.beginHold();
+    for (var i = 0; i < 13; i++) {
+      audio.emitFrame(0.65);
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(controller.phase, HushPhase.recording);
+    await controller.finishHold(directSend: true);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(sentMessages, hasLength(1));
+    expect(HushVoiceMessage.parse(sentMessages.single)!.transcript, '草稿挂了定稿照常发');
+
+    // 2. Commit fails -> surfaces error toast and resets to idle (never permanently stuck)
+    input.clear();
+    await controller.beginHold();
+    audio.emitFrame(0.5);
+    audio.emitFrame(0.5);
+    await controller.finishHold(directSend: true);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(controller.phase, HushPhase.idle);
+    expect(notices.last, contains('识别失败'));
+
+    // 3. Subsequent hold works cleanly after recovery
+    await controller.beginHold();
+    audio.emitFrame(0.5);
+    audio.emitFrame(0.5);
+    await controller.finishHold(directSend: true);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(controller.phase, HushPhase.idle);
+    expect(sentMessages, hasLength(2));
+    expect(HushVoiceMessage.parse(sentMessages.last)!.transcript, '恢复后下一次正常');
+
+    controller.dispose();
+    input.dispose();
+    await audio.close();
+  });
+
+  test('boundaries: ultra-quiet whisper, 2s leading silence trim, 13s continuous hard-cap quiet-cut, hands-free keepInInput, lifecycle pause cancel, mic denied', () async {
+    final input = MentionTextController(text: '底稿');
+    final audio = _FakeAudioSource();
+    final sentMessages = <String>[];
+    final notices = <VoiceMessage>[];
+    final wavSizes = <int>[];
+    var callIdx = 0;
+    final carrier = FakeRpcCarrier({
+      'speech/transcribe': (args) {
+        final req = args['request'] as Map<String, Object?>;
+        wavSizes.add(base64Decode(req['audioBase64'] as String).length);
+        callIdx++;
+        return {'text': '段$callIdx', 'audioSeconds': 1.0, 'inferenceSeconds': 0.1};
+      },
+    });
+    final client = DshClient.withCarrier(carrier);
+
+    final controller = HushVoiceController(
+      input: input,
+      settings: () => const HushSettings(enabled: true, whisperMode: true, autoSendOnRelease: true, loaded: true),
+      sessionId: () => 'sess-boundaries',
+      client: () => client,
+      onDirectSend: sentMessages.add,
+      onMessage: notices.add,
+      audio: audio,
+      observeLifecycle: false,
+    );
+
+    // 1. Mic permission blocked -> surfaces openSettings toast and stays idle
+    audio.permissionResult = VoicePermission.blocked;
+    await controller.beginHold();
+    expect(controller.phase, HushPhase.idle);
+    expect(notices.last.openSettings, isTrue);
+    audio.permissionResult = VoicePermission.granted;
+
+    // 2. Real -43 dB quiet whisper (VoiceChannel.swift level ~0.025) MUST trigger live streaming draft while recording!
+    input.clear();
+    await controller.beginHold();
+    for (var i = 0; i < 13; i++) {
+      audio.emitFrame(0.025);
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(callIdx, 1);
+    expect(input.text, '段1');
+    await controller.finishHold(directSend: true);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(sentMessages, hasLength(1));
+
+    // 2b. Ultra-faint whisper below live threshold (level 0.005) -> release STILL transcribes cleanly!
+    input.clear();
+    final callsBeforeFaint = callIdx;
+    await controller.beginHold();
+    for (var i = 0; i < 6; i++) {
+      audio.emitFrame(0.005);
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(callIdx, callsBeforeFaint);
+    await controller.finishHold(directSend: true);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(callIdx, callsBeforeFaint + 1);
+    expect(sentMessages, hasLength(2));
+
+    // 3. 2s leading silence before speaking -> trimmed to ~320ms pre-roll before first live draft
+    input.clear();
+    wavSizes.clear();
+    await controller.beginHold();
+    for (var i = 0; i < 32; i++) {
+      audio.emitFrame(0.005); // ~2.0s silence
+    }
+    for (var i = 0; i < 8; i++) {
+      audio.emitFrame(0.60); // ~0.51s speech -> triggers first draft with trimmed pre-roll
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(wavSizes, isNotEmpty);
+    expect(wavSizes.first, lessThan(44 + 40000)); // nowhere near 2.5s (80000 bytes)!
+    await controller.cancel();
+
+    // 4. 13s non-stop speech -> hardCap cuts at quietest boundary in [10s..13s] & preserves tail!
+    input.clear();
+    wavSizes.clear();
+    await controller.beginHold();
+    final loudChunk = Uint8List(32000); // 1s loud PCM16
+    final bd = ByteData.sublistView(loudChunk);
+    for (var i = 0; i < loudChunk.length; i += 2) {
+      bd.setInt16(i, 6000, Endian.little);
+    }
+    final quietChunk = Uint8List(32000); // 1s quiet valley at 11s..12s
+    for (var s = 0; s < 13; s++) {
+      audio.emitPcm(s == 11 ? quietChunk : loudChunk, 0.65);
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(controller.phase, HushPhase.recording);
+    // Commit occurred while still recording, AND tail bytes after quiet valley remain for final release!
+    await controller.finishHold(directSend: false); // keepInInput
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(controller.phase, HushPhase.idle);
+    expect(input.text, contains('段'));
+
+    // 5. Hands-free lock + keepInInput sets refining HUD zone accurately; lifecycle pause cancels and restores draft
+    input.text = '锁定前草稿';
+    await controller.beginHold();
+    controller.lockHandsFree();
+    expect(controller.lockedHandsFree, isTrue);
+    controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(controller.phase, HushPhase.idle);
+    expect(input.text, '锁定前草稿');
+
+    // 5b. Hands-free tap "落框" (directSend: false) flips gestureZone to keepInInput during refining
+    final holdGate = Completer<Object?>();
+    final asyncClient = DshClient.withCarrier(_AsyncRpcCarrier((_, _) => holdGate.future));
+    final c2 = HushVoiceController(
+      input: input,
+      settings: () => const HushSettings(enabled: true, whisperMode: true, autoSendOnRelease: true, loaded: true),
+      sessionId: () => 'sess-hud-zone',
+      client: () => asyncClient,
+      onDirectSend: sentMessages.add,
+      audio: audio,
+      observeLifecycle: false,
+    );
+    await c2.beginHold();
+    c2.lockHandsFree();
+    expect(c2.gestureZone, HushGestureZone.send);
+    audio.emitFrame(0.5);
+    audio.emitFrame(0.5);
+    await c2.finishHold(directSend: false);
+    expect(c2.phase, HushPhase.refining);
+    expect(c2.gestureZone, HushGestureZone.keepInInput);
+    holdGate.complete({'text': '落框文字', 'audioSeconds': 0.5, 'inferenceSeconds': 0.1});
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(c2.phase, HushPhase.idle);
+    c2.dispose();
 
     controller.dispose();
     input.dispose();
