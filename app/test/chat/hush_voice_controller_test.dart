@@ -8,6 +8,7 @@ import 'package:dsh_app/ui/chat/voice/hush_voice_controller.dart';
 import 'package:dsh_app/ui/chat/voice/hush_voice_message.dart';
 import 'package:dsh_app/ui/chat/voice/hush_widgets.dart';
 import 'package:dsh_app/ui/chat/voice/voice_bridge.dart';
+import 'package:dsh_app/ui/chat/voice/voice_controller.dart' show VoiceMessage;
 import 'package:dsh_app/ui/shell/drawer_drag.dart';
 import 'package:dsh_client/dsh_client.dart';
 import 'package:dsh_remote/dsh_remote.dart' show harnessRemoteAllowlist;
@@ -655,6 +656,7 @@ void main() {
     await controller.beginHold();
     audio.emitFrame(0.5);
     audio.emitFrame(0.5);
+    await Future<void>.delayed(Duration.zero);
     await controller.finishHold(directSend: true);
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(controller.phase, HushPhase.idle);
@@ -664,6 +666,7 @@ void main() {
     await controller.beginHold();
     audio.emitFrame(0.5);
     audio.emitFrame(0.5);
+    await Future<void>.delayed(Duration.zero);
     await controller.finishHold(directSend: true);
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(controller.phase, HushPhase.idle);
@@ -800,6 +803,7 @@ void main() {
     expect(c2.gestureZone, HushGestureZone.send);
     audio.emitFrame(0.5);
     audio.emitFrame(0.5);
+    await Future<void>.delayed(Duration.zero);
     await c2.finishHold(directSend: false);
     expect(c2.phase, HushPhase.refining);
     expect(c2.gestureZone, HushGestureZone.keepInInput);
